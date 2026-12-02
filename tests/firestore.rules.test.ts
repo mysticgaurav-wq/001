@@ -104,16 +104,22 @@ test('GitHub Actions CI workflow configures Java 21, Node 22 + npm 10.9.9, npm c
 test('firestore.rules enforces global deny-by-default, UID-only /admins auth, and maps all 15 blueprint collections', () => {
   assert.match(firestoreRules, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;/);
 
-  // Pure UID-based lookup on /admins/$(request.auth.uid)
+  // Pure UID-based lookup on /admins/$(request.auth.uid) using single cached path variable
   assert.match(
     firestoreRules,
-    /exists\(\/databases\/\$\(database\)\/documents\/admins\/\$\(request\.auth\.uid\)\)/,
+    /let p = \/databases\/\$\(database\)\/documents\/admins\/\$\(request\.auth\.uid\);/,
   );
-  assert.match(
-    firestoreRules,
-    /get\(\/databases\/\$\(database\)\/documents\/admins\/\$\(request\.auth\.uid\)\)\.data\.active == true/,
-  );
+  assert.match(firestoreRules, /exists\(p\) && isActiveAdminDoc\(get\(p\)\.data\)/);
+  assert.match(firestoreRules, /d\.active == true && d\.role in \['super_admin', 'catalogue_admin', 'reviewer'\]/);
   assert.doesNotMatch(firestoreRules, /request\.auth\.token\.email\s*==/);
+
+  // Verify every function in firestore.rules stays strictly within Firestore's max 10 let-bindings limit
+  const fnBodies = firestoreRules.split(/function\s+\w+\([^)]*\)\s*\{/).slice(1);
+  for (const body of fnBodies) {
+    const fnSection = body.split(/\n    \}/)[0] ?? '';
+    const letCount = (fnSection.match(/\blet\s+\w+\s*=/g) ?? []).length;
+    assert.ok(letCount <= 10, `Firestore Rules function exceeded 10 let bindings (found ${letCount})`);
+  }
 
   const requiredMatches = [
     'match /admins/{adminUid}',
@@ -174,21 +180,29 @@ test('Dirty Dozen Invariants: rules and schemas block all 12 adversarial vectors
   );
 
   // #5: Identity spoofing (createdBy == request.auth.uid)
-  assert.match(firestoreRules, /incoming\(\)\.createdBy == request\.auth\.uid/);
+  assert.match(firestoreRules, /(incoming\(\)|d)\.createdBy == request\.auth\.uid/);
 
   // #6: Resource poisoning via oversized ID (isValidId <= 128 + regex)
   assert.match(firestoreRules, /function isValidId\(id\)/);
   assert.match(firestoreRules, /id\.size\(\) <= 128/);
 
   // #7: Bounded arrays (searchTags <= 20, additionalImageRefs <= 12)
-  assert.match(firestoreRules, /data\.searchTags\.size\(\) <= 20/);
-  assert.match(firestoreRules, /data\.additionalImageRefs\.size\(\) <= 12/);
+  assert.match(firestoreRules, /function isValidImageList\(imgs\)[\s\S]*n <= 12/);
+  assert.match(firestoreRules, /function isValidTagList\(tags\)[\s\S]*n <= 20/);
 
-  // #8: Base64 data: URL blocked in Firestore rules
-  assert.match(firestoreRules, /!val\.matches\('\^data:\.\*'\)/);
+  // #8: Base64 data:/javascript:/vbscript: schemes & embedded CR/LF newlines blocked in Firestore rules
+  assert.match(firestoreRules, /val\.matches\('\^\[\^\\\\r\\\\n\]\+\$'\)/);
+  assert.match(
+    firestoreRules,
+    /!val\.lower\(\)\.matches\('\^\\\\s\*\(data\|javascript\|vbscript\):\[\\\\s\\\\S\]\*'\)/,
+  );
 
-  // #9: Immutable timestamps & creator fields
+  // #9: Immutable timestamps & creator fields + product category integrity on update
   assert.match(firestoreRules, /data\.createdAt == prev\.createdAt && data\.updatedAt == request\.time/);
+  assert.match(
+    firestoreRules,
+    /d\.categoryId == prev\.categoryId \|\| exists\(\/databases\/\$\(database\)\/documents\/categories\/\$\(d\.categoryId\)\)/,
+  );
 
   // #10: Audit logs permanently append-only (update/delete forbidden)
   assert.match(firestoreRules, /match \/auditLogs\/\{logId\}[\s\S]*allow update, delete: if false;/);

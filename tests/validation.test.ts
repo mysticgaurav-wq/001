@@ -13,6 +13,13 @@ import {
   supplierInputSchema,
   validateAndBuildStoragePath,
 } from '../src/shared/validation';
+import {
+  buildBulkItemIdempotencyKey,
+  chunkForControlledBatchWrites,
+  deriveDeterministicProductId,
+  evaluateBulkProductBatch,
+  MAX_BULK_BATCH_ITEMS,
+} from '../src/shared/bulkImportFoundation';
 
 test('productInputSchema accepts minimal mandatory fields and preserves nulls for missing attributes', () => {
   const parsed = productInputSchema.parse({
@@ -81,6 +88,25 @@ test('productInputSchema rejects Base64 data URLs and javascript: schemes in ima
       primaryImageRef: 'javascript:alert(1)',
     });
   });
+
+  // Embedded newline and case-insensitive scheme bypasses must also be rejected
+  for (const badRef of [
+    'data:image/png;base64,\niVBORw0KGgo=',
+    'DATA:image/png;base64,abc',
+    'vbscript:msgbox(1)',
+    'optimized-web/prd/main.webp\nInjected',
+  ]) {
+    assert.throws(() => {
+      productInputSchema.parse({
+        sku: 'WD99-IMG-NL',
+        name: 'Newline Image Attempt',
+        categoryId: 'cat_wallpaper',
+        sellingUnit: 'roll',
+        status: 'draft',
+        primaryImageRef: badRef,
+      });
+    });
+  }
 });
 
 test('privatePricingInputSchema validates isolated confidential pricing payload', () => {
@@ -201,4 +227,118 @@ test('pagination helper and import job state machine enforce boundaries', () => 
   assert.equal(canTransitionImportJobStatus('completed', 'processing'), false);
   assert.equal(canTransitionImportJobStatus('cancelled', 'queued'), false);
   assert.equal(canTransitionImportJobStatus('failed', 'queued'), true);
+});
+
+test('Phase 1B bulk import foundation handles controlled chunking, duplicate detection, idempotency, checkpoints, and partial-failure recovery', () => {
+  // Chunking 550 items caps each chunk at MAX_BULK_BATCH_ITEMS (200) -> 3 chunks
+  const chunks = chunkForControlledBatchWrites(Array.from({ length: 550 }, (_, i) => i));
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[0].length, MAX_BULK_BATCH_ITEMS);
+  assert.equal(chunks[1].length, MAX_BULK_BATCH_ITEMS);
+  assert.equal(chunks[2].length, 150);
+
+  // Deterministic idempotency keys & Firestore-safe doc IDs
+  const keyA = buildBulkItemIdempotencyKey({
+    jobId: 'job_2026_01',
+    catalogueId: 'catlg_spring',
+    sourcePageNumber: 4,
+    sourceItemIndex: 1,
+    sku: 'wd99-wp-101',
+  });
+  const keyB = buildBulkItemIdempotencyKey({
+    jobId: 'job_2026_01',
+    catalogueId: 'catlg_spring',
+    sourcePageNumber: 4,
+    sourceItemIndex: 1,
+    sku: 'WD99-WP-101',
+  });
+  assert.equal(keyA, keyB);
+  assert.match(deriveDeterministicProductId('catlg_spring', 'WD99-WP-101'), /^[a-zA-Z0-9_-]{1,128}$/);
+
+  const sha = 'a'.repeat(64);
+  const result = evaluateBulkProductBatch({
+    jobId: 'job_2026_01',
+    catalogueId: 'catlg_spring',
+    supplierId: 'sup_delhi',
+    checkpointPage: 2,
+    existingSkus: ['WD99-EXISTING'],
+    existingImageHashes: ['b'.repeat(64)],
+    items: [
+      {
+        sourcePageNumber: 3,
+        sourceItemIndex: 0,
+        imageSha256: sha,
+        product: {
+          sku: 'WD99-NEW-1',
+          name: 'Valid Linen Roll',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'draft',
+        },
+        privatePricing: {
+          purchasePrice: 1200,
+          currency: 'INR',
+        },
+      },
+      // Duplicate of existing catalogue SKU
+      {
+        sourcePageNumber: 3,
+        sourceItemIndex: 1,
+        product: {
+          sku: 'wd99-existing',
+          name: 'Existing Duplicate',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'draft',
+        },
+      },
+      // Duplicate within same batch
+      {
+        sourcePageNumber: 4,
+        sourceItemIndex: 0,
+        product: {
+          sku: 'WD99-NEW-1',
+          name: 'In-Batch Duplicate',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'draft',
+        },
+      },
+      // Duplicate image SHA-256 hash
+      {
+        sourcePageNumber: 4,
+        sourceItemIndex: 1,
+        imageSha256: 'b'.repeat(64),
+        product: {
+          sku: 'WD99-IMG-DUP',
+          name: 'Duplicate Hash Item',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'draft',
+        },
+      },
+      // Recoverable invalid item (leaked purchasePrice on public product) -> quarantined without aborting valid items
+      {
+        sourcePageNumber: 5,
+        sourceItemIndex: 0,
+        product: {
+          sku: 'WD99-BAD-1',
+          name: 'Bad Ghost Cost',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'draft',
+          purchasePrice: 500,
+        },
+      },
+    ],
+  });
+
+  assert.equal(result.accepted.length, 1);
+  assert.equal(result.duplicates.length, 3);
+  assert.equal(result.failed.length, 1);
+  assert.equal(result.failed[0].recoverable, true);
+  assert.equal(result.checkpoint.nextCheckpointPage, 4);
+  assert.equal(result.checkpoint.estimatedFirestoreBatchOps, 3);
+  assert.equal(result.checkpoint.fitsSingleWriteBatch, true);
+  assert.equal(result.checkpoint.partialRecoveryRequired, true);
 });

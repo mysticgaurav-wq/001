@@ -449,6 +449,69 @@ test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload
       }),
     });
     assert.equal(traversal.status, 400);
+
+    // 10. Phase 1B bulk batch validation endpoint requires admin auth and executes NO DB writes
+    const viewerBatchBlocked = await fetch(`${srv.baseUrl}/api/v1/validate/product-batch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-viewer-non-admin-token-12345',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(viewerBatchBlocked.status, 403);
+
+    const adminBatchRes = await fetch(`${srv.baseUrl}/api/v1/validate/product-batch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-super-admin-token-1234567890',
+      },
+      body: JSON.stringify({
+        jobId: 'job_phase1b_test',
+        catalogueId: 'catlg_2026',
+        checkpointPage: 1,
+        items: [
+          {
+            sourcePageNumber: 2,
+            sourceItemIndex: 0,
+            product: {
+              sku: 'WD99-BATCH-01',
+              name: 'Batch Validated Wallpaper',
+              categoryId: 'cat_wallpaper',
+              sellingUnit: 'roll',
+              status: 'draft',
+            },
+          },
+          {
+            sourcePageNumber: 2,
+            sourceItemIndex: 1,
+            product: {
+              sku: 'WD99-BATCH-02',
+              name: 'Batch Newline Image Blocked',
+              categoryId: 'cat_wallpaper',
+              sellingUnit: 'roll',
+              primaryImageRef: 'data:image/png;base64,\nblocked',
+              status: 'draft',
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(adminBatchRes.status, 200);
+    const batchJson = (await adminBatchRes.json()) as {
+      valid: boolean;
+      writeExecuted: boolean;
+      accepted: unknown[];
+      failed: unknown[];
+      checkpoint: { fitsSingleWriteBatch: boolean; partialRecoveryRequired: boolean };
+    };
+    assert.equal(batchJson.writeExecuted, false);
+    assert.equal(batchJson.valid, false);
+    assert.equal(batchJson.accepted.length, 1);
+    assert.equal(batchJson.failed.length, 1);
+    assert.equal(batchJson.checkpoint.fitsSingleWriteBatch, true);
+    assert.equal(batchJson.checkpoint.partialRecoveryRequired, true);
   } finally {
     await srv.close();
   }

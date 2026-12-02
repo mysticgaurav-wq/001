@@ -83,8 +83,11 @@ const safeImageRefSchema = z
   .refine(
     (val) =>
       val.length === 0 ||
-      (!val.toLowerCase().startsWith('data:') && !val.toLowerCase().startsWith('javascript:')),
-    { message: 'Base64 data URLs and javascript: schemes are forbidden in Firestore image references' },
+      (!/[\r\n]/.test(val) && !/^\s*(data|javascript|vbscript):/i.test(val)),
+    {
+      message:
+        'Image references must not contain line breaks or data:/javascript:/vbscript: schemes',
+    },
   );
 
 export const categoryInputSchema = z.object({

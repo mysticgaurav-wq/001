@@ -20,6 +20,11 @@ import {
 } from './authMiddleware';
 import { createRateLimitMiddleware } from './rateLimit';
 import { SCHEMA_VERSION } from '../types/domain';
+import {
+  evaluateBulkProductBatch,
+  MAX_BULK_BATCH_ITEMS,
+  MAX_FIRESTORE_BATCH_OPS,
+} from '../shared/bulkImportFoundation';
 
 export interface ApiRouterOptions {
   verifier?: TokenVerifier;
@@ -148,6 +153,22 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
     }
   });
 
+  // Phase 1B-ready controlled batch validation (validate-only; performs NO Firestore writes)
+  router.post('/validate/product-batch', requireAdmin, (req: Request, res: Response) => {
+    try {
+      const evaluation = evaluateBulkProductBatch(req.body);
+      res.json({
+        valid: evaluation.failed.length === 0,
+        schemaVersion: SCHEMA_VERSION,
+        writeExecuted: false,
+        ...evaluation,
+        validatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      sendValidationError(res, error);
+    }
+  });
+
   router.post('/validate/category', requireAdmin, (req: Request, res: Response) => {
     try {
       const sanitized = categoryInputSchema.parse(req.body);
@@ -237,6 +258,15 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
         'thumbnails/{productId}/{file}',
         'exports/{exportId}/{file}',
       ],
+      bulkWriteArchitecture: {
+        maxItemsPerControlledBatch: MAX_BULK_BATCH_ITEMS,
+        maxFirestoreOpsPerBatch: MAX_FIRESTORE_BATCH_OPS,
+        validationEndpoint: '/api/v1/validate/product-batch',
+        duplicateDetectionSignals: ['sku_in_catalogue', 'sku_in_batch', 'image_sha256'],
+        idempotencyStrategy: 'jobId:catalogueId:page:slot:sku + deterministic product ID',
+        checkpointField: 'importJobs/{jobId}.checkpointPage',
+        partialFailureRecovery: 'Per-item validation quarantine without aborting valid batch items',
+      },
     });
   });
 

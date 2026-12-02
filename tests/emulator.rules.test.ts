@@ -148,6 +148,26 @@ async function clearNamedDatabase(databaseId: string): Promise<void> {
   }
 }
 
+/**
+ * Ensures negative security tests fail specifically due to rule denial (PERMISSION_DENIED)
+ * and NEVER pass falsely because an unrelated rule crashed or exceeded the 1,000-expression limit.
+ */
+async function assertPermissionDenied<T>(promise: Promise<T>, label: string): Promise<void> {
+  const err = (await assertFails(promise)) as { code?: string; message?: string };
+  const msg = String(err?.message ?? err ?? '');
+  const code = String(err?.code ?? '');
+  assert.doesNotMatch(
+    msg,
+    /maximum evaluation limit|1000 expressions|evaluation error|Null value error/i,
+    `Negative test "${label}" failed due to a rules evaluation/limit error instead of security denial: ${msg}`,
+  );
+  assert.match(
+    `${code} ${msg}`,
+    /permission[-_]denied|PERMISSION_DENIED|unauthorized|false for '(create|update|delete|get|list)'/i,
+    `Negative test "${label}" did not fail with PERMISSION_DENIED: ${code} ${msg}`,
+  );
+}
+
 before(async () => {
   fsHost = parseHostPort(process.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1', 8080);
   stHost = parseHostPort(process.env.FIREBASE_STORAGE_EMULATOR_HOST, '127.0.0.1', 9199);
@@ -451,11 +471,11 @@ test('4. Admin migration security: unauthorized users cannot repeat admin migrat
   );
 });
 
-test('5. Product CRUD: create, read, update, status transitions, immutable createdBy, orphan category guard, and delete protection', async () => {
+test('5. Product CRUD: minimum & fully populated 35-field create/update, status-only update, category integrity on create/update, immutable fields, and delete protection', async () => {
   const { db: adminDb } = authClients(CATALOGUE_ADMIN_UID, 'catalogue@walldecor99.in', true);
 
-  // Orphaned product with non-existent categoryId must fail
-  await assertFails(
+  // Orphaned product with non-existent categoryId must fail with PERMISSION_DENIED
+  await assertPermissionDenied(
     setDoc(doc(adminDb, 'products', 'prd_orphan_cat'), {
       id: 'prd_orphan_cat',
       sku: 'WD99-ORPHAN-1',
@@ -468,9 +488,32 @@ test('5. Product CRUD: create, read, update, status transitions, immutable creat
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
+    'orphan category on product create',
   );
 
-  // Valid product create succeeds
+  // Minimum valid product create + status-only update succeeds
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'products', 'prd_min_001'), {
+      id: 'prd_min_001',
+      sku: 'WD99-MIN-001',
+      name: 'Minimal Linen Roll',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      status: 'draft',
+      createdBy: CATALOGUE_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      schemaVersion: SCHEMA_VERSION,
+    }),
+  );
+  await assertSucceeds(
+    updateDoc(doc(adminDb, 'products', 'prd_min_001'), {
+      status: 'reviewed',
+      updatedAt: serverTimestamp(),
+    }),
+  );
+
+  // Fully populated 35-field product (ALL 35 fields non-null) create succeeds well below 1,000 expressions
   await assertSucceeds(
     setDoc(doc(adminDb, 'products', 'prd_crud_001'), {
       id: 'prd_crud_001',
@@ -479,19 +522,22 @@ test('5. Product CRUD: create, read, update, status transitions, immutable creat
       name: 'Travertine Linen Wallpaper',
       description: 'Textured heavy vinyl-backed linen wallpaper.',
       categoryId: 'cat_wallpaper',
-      subcategoryId: null,
-      brandId: null,
-      supplierId: null,
-      catalogueId: null,
+      subcategoryId: 'sub_textured_linen',
+      brandId: 'brd_atelier',
+      supplierId: 'sup_delhi_01',
+      catalogueId: 'catlg_spring_2026',
       sourcePdfPageNumber: 12,
       primaryImageRef: 'optimized-web/prd_crud_001/main.webp',
-      additionalImageRefs: [],
+      additionalImageRefs: [
+        'optimized-web/prd_crud_001/angle_1.webp',
+        'optimized-web/prd_crud_001/angle_2.webp',
+      ],
       colour: 'Warm Ivory',
       designPattern: 'Linen Weave',
       material: 'Non-Woven Vinyl',
       width: 53,
       height: 1000,
-      length: null,
+      length: 1000,
       thickness: 0.6,
       coverageArea: 57,
       measurementUnit: 'cm',
@@ -501,7 +547,7 @@ test('5. Product CRUD: create, read, update, status transitions, immutable creat
       gstRate: 18,
       stockQuantity: 120,
       minOrderQuantity: 1,
-      variantCount: 0,
+      variantCount: 2,
       searchTags: ['linen', 'ivory', 'wallpaper'],
       status: 'draft',
       createdBy: CATALOGUE_ADMIN_UID,
@@ -511,7 +557,7 @@ test('5. Product CRUD: create, read, update, status transitions, immutable creat
     }),
   );
 
-  // Read & status transitions succeed
+  // Read & status-only transitions succeed
   const fetched = await assertSucceeds(getDoc(doc(adminDb, 'products', 'prd_crud_001')));
   assert.equal(fetched.data()?.sku, 'WD99-WP-001');
 
@@ -528,19 +574,51 @@ test('5. Product CRUD: create, read, update, status transitions, immutable creat
     }),
   );
 
-  // Immutable createdBy tampering and hard delete are blocked
-  await assertFails(
+  // Full product edit + valid category transfer to another existing category succeeds
+  await assertSucceeds(
+    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
+      name: 'Travertine Linen Fluted Panel',
+      categoryId: 'cat_wall_panels',
+      sellingPrice: 2950,
+      searchTags: ['linen', 'ivory', 'panel', 'fluted'],
+      updatedAt: serverTimestamp(),
+    }),
+  );
+
+  // Changing categoryId to a non-existent category MUST fail (prevents orphan category reference on update)
+  await assertPermissionDenied(
+    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
+      categoryId: 'cat_nonexistent_orphan',
+      updatedAt: serverTimestamp(),
+    }),
+    'orphan category on product update',
+  );
+
+  // Immutable createdBy, id, schemaVersion tampering and hard delete are blocked
+  await assertPermissionDenied(
     updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
       createdBy: SUPER_ADMIN_UID,
       updatedAt: serverTimestamp(),
     }),
+    'immutable createdBy tamper',
   );
-  await assertFails(deleteDoc(doc(adminDb, 'products', 'prd_crud_001')));
+  await assertPermissionDenied(
+    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
+      schemaVersion: 2,
+      updatedAt: serverTimestamp(),
+    }),
+    'immutable schemaVersion tamper',
+  );
+  await assertPermissionDenied(
+    deleteDoc(doc(adminDb, 'products', 'prd_crud_001')),
+    'product hard delete',
+  );
 });
 
-test('6. Maximum product payload: passes at exact schema ceilings and fails above security limits', async () => {
+test('6. Maximum product payload: passes at exact 35-field ceilings (create & update) and rejects oversized arrays, invalid types, unsafe image refs, and embedded newline bypasses', async () => {
   const { db: adminDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', true);
 
+  // Maximum valid 35-field payload (ALL 35 fields non-null at exact schema ceilings) on CREATE
   await assertSucceeds(
     setDoc(doc(adminDb, 'products', 'prd_max_valid'), {
       id: 'prd_max_valid',
@@ -549,10 +627,10 @@ test('6. Maximum product payload: passes at exact schema ceilings and fails abov
       name: 'N'.repeat(200),
       description: 'D'.repeat(2000),
       categoryId: 'cat_wall_panels',
-      subcategoryId: null,
-      brandId: null,
-      supplierId: null,
-      catalogueId: null,
+      subcategoryId: 'S'.repeat(128),
+      brandId: 'R'.repeat(128),
+      supplierId: 'U'.repeat(128),
+      catalogueId: 'C'.repeat(128),
       sourcePdfPageNumber: 5000,
       primaryImageRef: 'optimized-web/prd_max_valid/hero.webp',
       additionalImageRefs: Array.from(
@@ -575,7 +653,7 @@ test('6. Maximum product payload: passes at exact schema ceilings and fails abov
       stockQuantity: 10000000,
       minOrderQuantity: 1000000,
       variantCount: 500,
-      searchTags: Array.from({ length: 20 }, (_, i) => `tag_${i}`),
+      searchTags: Array.from({ length: 20 }, (_, i) => `tag_${String(i).padStart(2, '0')}_${'t'.repeat(30)}`),
       status: 'reviewed',
       createdBy: SUPER_ADMIN_UID,
       createdAt: serverTimestamp(),
@@ -584,8 +662,18 @@ test('6. Maximum product payload: passes at exact schema ceilings and fails abov
     }),
   );
 
-  // Exceeding 20 searchTags must fail
-  await assertFails(
+  // Maximum valid 35-field payload on UPDATE (including category transfer + full ceiling arrays)
+  await assertSucceeds(
+    updateDoc(doc(adminDb, 'products', 'prd_max_valid'), {
+      categoryId: 'cat_wallpaper',
+      sellingPrice: 99999999,
+      status: 'published',
+      updatedAt: serverTimestamp(),
+    }),
+  );
+
+  // Exceeding 20 searchTags must fail with PERMISSION_DENIED
+  await assertPermissionDenied(
     setDoc(doc(adminDb, 'products', 'prd_too_many_tags'), {
       id: 'prd_too_many_tags',
       sku: 'WD99-OVER-TAGS',
@@ -599,10 +687,11 @@ test('6. Maximum product payload: passes at exact schema ceilings and fails abov
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
+    'searchTags > 20',
   );
 
-  // Exceeding 12 additionalImageRefs must fail
-  await assertFails(
+  // Exceeding 12 additionalImageRefs must fail with PERMISSION_DENIED
+  await assertPermissionDenied(
     setDoc(doc(adminDb, 'products', 'prd_too_many_imgs'), {
       id: 'prd_too_many_imgs',
       sku: 'WD99-OVER-IMGS',
@@ -616,28 +705,113 @@ test('6. Maximum product payload: passes at exact schema ceilings and fails abov
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
+    'additionalImageRefs > 12',
   );
 
-  // Inline base64 data: URI must fail
-  await assertFails(
-    setDoc(doc(adminDb, 'products', 'prd_base64_blob'), {
-      id: 'prd_base64_blob',
-      sku: 'WD99-BASE64',
-      name: 'Base64 Blocked',
+  // Invalid field types (string instead of number, non-list arrays) must fail with PERMISSION_DENIED
+  await assertPermissionDenied(
+    setDoc(doc(adminDb, 'products', 'prd_bad_num_type'), {
+      id: 'prd_bad_num_type',
+      sku: 'WD99-BAD-TYPE',
+      name: 'Bad Numeric Type',
       categoryId: 'cat_wall_panels',
       sellingUnit: 'panel',
-      primaryImageRef: 'data:image/png;base64,iVBORw0KGgo=',
+      width: '53',
       status: 'draft',
       createdBy: SUPER_ADMIN_UID,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
+    'invalid string width',
   );
 
-  // Oversized doc ID (> 128 chars) must fail
+  await assertPermissionDenied(
+    setDoc(doc(adminDb, 'products', 'prd_bad_tags_type'), {
+      id: 'prd_bad_tags_type',
+      sku: 'WD99-BAD-TAGS',
+      name: 'Bad Tags Type',
+      categoryId: 'cat_wall_panels',
+      sellingUnit: 'panel',
+      searchTags: 'not-a-list',
+      status: 'draft',
+      createdBy: SUPER_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      schemaVersion: SCHEMA_VERSION,
+    }),
+    'non-list searchTags',
+  );
+
+  // Unsafe image refs (data:, uppercase DATA:, javascript:, vbscript:, tail element) must fail
+  for (const [suffix, badRef] of [
+    ['base64', 'data:image/png;base64,iVBORw0KGgo='],
+    ['upper_data', 'DATA:image/png;base64,iVBORw0KGgo='],
+    ['js_scheme', '  javascript:alert(1)'],
+    ['vb_scheme', 'vbscript:msgbox(1)'],
+    ['nl_data', 'data:image/png;base64,\niVBORw0KGgo='],
+    ['nl_js', 'javascript:alert(1)\nconsole.log(2)'],
+    ['nl_path', 'optimized-web/prd/main.webp\nX-Injected: 1'],
+  ] as const) {
+    await assertPermissionDenied(
+      setDoc(doc(adminDb, 'products', `prd_img_${suffix}`), {
+        id: `prd_img_${suffix}`,
+        sku: `WD99-IMG-${suffix.toUpperCase()}`,
+        name: `Unsafe Image ${suffix}`,
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        primaryImageRef: badRef,
+        status: 'draft',
+        createdBy: SUPER_ADMIN_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        schemaVersion: SCHEMA_VERSION,
+      }),
+      `unsafe primaryImageRef (${suffix})`,
+    );
+  }
+
+  // Unsafe tail element in additionalImageRefs must fail
+  await assertPermissionDenied(
+    setDoc(doc(adminDb, 'products', 'prd_bad_tail_img'), {
+      id: 'prd_bad_tail_img',
+      sku: 'WD99-TAIL-IMG',
+      name: 'Tail Unsafe Image',
+      categoryId: 'cat_wall_panels',
+      sellingUnit: 'panel',
+      additionalImageRefs: [
+        'optimized-web/prd/valid.webp',
+        'data:image/png;base64,\nevil',
+      ],
+      status: 'draft',
+      createdBy: SUPER_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      schemaVersion: SCHEMA_VERSION,
+    }),
+    'unsafe tail additionalImageRef with newline',
+  );
+
+  // Embedded newline bypass attempt in SKU must fail
+  await assertPermissionDenied(
+    setDoc(doc(adminDb, 'products', 'prd_nl_sku'), {
+      id: 'prd_nl_sku',
+      sku: 'WD99-OK\nINJECTED',
+      name: 'Newline SKU',
+      categoryId: 'cat_wall_panels',
+      sellingUnit: 'panel',
+      status: 'draft',
+      createdBy: SUPER_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      schemaVersion: SCHEMA_VERSION,
+    }),
+    'embedded newline in SKU',
+  );
+
+  // Oversized doc ID (> 128 chars) must fail with PERMISSION_DENIED
   const oversizedId = 'p'.repeat(140);
-  await assertFails(
+  await assertPermissionDenied(
     setDoc(doc(adminDb, 'products', oversizedId), {
       id: oversizedId,
       sku: 'WD99-BIG-ID',
@@ -650,6 +824,7 @@ test('6. Maximum product payload: passes at exact schema ceilings and fails abov
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
+    'oversized product doc ID',
   );
 });
 
@@ -961,4 +1136,68 @@ test('11. Named database consistency: Firestore client, Storage cross-service ru
   } finally {
     await deleteAdminApp(adminApp);
   }
+});
+
+test('12. Product write security regression: unauthorized roles and shadow purchasePrice updates fail strictly with PERMISSION_DENIED', async () => {
+  const { db: unauthDb } = createTestClients(undefined);
+  const { db: viewerDb } = authClients(VIEWER_UID, 'viewer@example.com', true);
+  const { db: unverifiedDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', false);
+  const { db: inactiveDb } = authClients(INACTIVE_ADMIN_UID, 'revoked@walldecor99.in', true);
+  const { db: adminDb } = authClients(CATALOGUE_ADMIN_UID, 'catalogue@walldecor99.in', true);
+
+  // Create a valid product first as active admin
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'products', 'prd_sec_reg_1'), {
+      id: 'prd_sec_reg_1',
+      sku: 'WD99-SEC-01',
+      name: 'Security Regression Panel',
+      categoryId: 'cat_wall_panels',
+      sellingUnit: 'panel',
+      status: 'draft',
+      createdBy: CATALOGUE_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      schemaVersion: SCHEMA_VERSION,
+    }),
+  );
+
+  // Unauthorized create attempts fail strictly with PERMISSION_DENIED
+  for (const [label, dbClient, actorUid] of [
+    ['unauthenticated create', unauthDb, 'anon'],
+    ['viewer create', viewerDb, VIEWER_UID],
+    ['unverified admin create', unverifiedDb, SUPER_ADMIN_UID],
+    ['inactive admin create', inactiveDb, INACTIVE_ADMIN_UID],
+  ] as const) {
+    await assertPermissionDenied(
+      setDoc(doc(dbClient, 'products', `prd_unauth_${actorUid}`), {
+        id: `prd_unauth_${actorUid}`,
+        sku: 'WD99-UNAUTH-1',
+        name: 'Unauthorized Product',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        status: 'draft',
+        createdBy: actorUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        schemaVersion: SCHEMA_VERSION,
+      }),
+      label,
+    );
+  }
+
+  // Unauthorized update attempts and shadow purchasePrice injection on update fail with PERMISSION_DENIED
+  await assertPermissionDenied(
+    updateDoc(doc(viewerDb, 'products', 'prd_sec_reg_1'), {
+      status: 'published',
+      updatedAt: serverTimestamp(),
+    }),
+    'viewer product status update',
+  );
+  await assertPermissionDenied(
+    updateDoc(doc(adminDb, 'products', 'prd_sec_reg_1'), {
+      purchasePrice: 950,
+      updatedAt: serverTimestamp(),
+    }),
+    'shadow purchasePrice injection on product update',
+  );
 });
