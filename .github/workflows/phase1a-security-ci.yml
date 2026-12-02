@@ -25,11 +25,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 24
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
           cache: 'npm'
+
+      - name: Align npm 10.9.9 with lockfile generator
+        run: |
+          if [ "$(npm -v)" != "10.9.9" ]; then
+            npm install -g npm@10.9.9
+          fi
 
       - name: Set up Java 21 (Temurin) for Firebase Emulator Suite
         uses: actions/setup-java@v4

@@ -1,7 +1,7 @@
 /**
  * Walldecor99 Catalogue Studio — Firebase Local Emulator Integration Tests
  *
- * Uses `@firebase/rules-unit-testing` + modular Firebase v13 SDK + Firebase Admin SDK
+ * Uses `@firebase/rules-unit-testing` + modular Firebase v12 SDK + Firebase Admin SDK
  * against REAL Firestore & Cloud Storage emulators on an isolated `demo-*` project,
  * explicitly targeting the named Firestore database `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`.
  *

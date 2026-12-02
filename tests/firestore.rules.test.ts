@@ -59,12 +59,13 @@ test('Zero permanent hardcoded administrator emails exist across rules, RBAC, fr
   assert.equal(firestoreRules, draftFirestoreRules);
 });
 
-test('GitHub Actions CI workflow configures Java 21, Node 22+, npm ci with lockfile, Firebase CLI, and real emulator tests on isolated demo project', () => {
+test('GitHub Actions CI workflow configures Java 21, Node 22 + npm 10.9.9, npm ci with cross-platform lockfile, Firebase CLI, and real emulator tests on isolated demo project', () => {
   const workflowPath = path.join(ROOT, '.github/workflows/phase1a-security-ci.yml');
   assert.ok(fs.existsSync(workflowPath), 'Missing .github/workflows/phase1a-security-ci.yml');
   const workflow = fs.readFileSync(workflowPath, 'utf-8');
   assert.match(workflow, /java-version:\s*['"]?21['"]?/);
-  assert.match(workflow, /node-version:\s*['"]?(22|24)['"]?/);
+  assert.match(workflow, /node-version:\s*['"]?22['"]?/);
+  assert.match(workflow, /npm@10\.9\.9/);
   assert.match(workflow, /npm ci/);
   assert.doesNotMatch(workflow, /--force|--legacy-peer-deps/);
   assert.match(workflow, /firebase-tools/);
@@ -79,9 +80,25 @@ test('GitHub Actions CI workflow configures Java 21, Node 22+, npm ci with lockf
     lockfileVersion?: number;
     packages?: Record<string, { version?: string }>;
   };
-  assert.ok((lockJson.lockfileVersion ?? 0) >= 2);
-  assert.match(lockJson.packages?.['node_modules/vite']?.version ?? '', /^8\./);
-  assert.match(lockJson.packages?.['node_modules/esbuild']?.version ?? '', /^0\.2[78]\./);
+  const pkgKeys = Object.keys(lockJson.packages ?? {});
+  assert.equal(lockJson.lockfileVersion, 3);
+  assert.equal(lockJson.packages?.['node_modules/vite']?.version, '8.4.1');
+  assert.match(lockJson.packages?.['node_modules/esbuild']?.version ?? '', /^0\.28\./);
+  assert.equal(lockJson.packages?.['node_modules/typescript']?.version, '5.9.3');
+  assert.equal(lockJson.packages?.['node_modules/firebase']?.version, '12.19.0');
+  assert.equal(lockJson.packages?.['node_modules/firebase-admin']?.version, '14.5.1');
+  assert.equal(lockJson.packages?.['node_modules/@firebase/rules-unit-testing']?.version, '5.0.2');
+
+  // Verify cross-platform optional native packages exist in lockfile to prevent npm ci EUSAGE on Linux CI
+  const oxidePkgs = pkgKeys.filter((k) => k.includes('@tailwindcss/oxide-'));
+  const lightningPkgs = pkgKeys.filter((k) => k.includes('lightningcss-'));
+  const rolldownPkgs = pkgKeys.filter((k) => k.includes('@rolldown/binding-'));
+  assert.ok(oxidePkgs.length >= 4, `Expected cross-platform @tailwindcss/oxide-* entries, got ${oxidePkgs.length}`);
+  assert.ok(lightningPkgs.length >= 4, `Expected cross-platform lightningcss-* entries, got ${lightningPkgs.length}`);
+  assert.ok(rolldownPkgs.length >= 4, `Expected cross-platform @rolldown/binding-* entries, got ${rolldownPkgs.length}`);
+  assert.ok(pkgKeys.some((k) => k.endsWith('@tailwindcss/oxide-linux-x64-gnu')));
+  assert.ok(pkgKeys.some((k) => k.endsWith('lightningcss-linux-x64-gnu')));
+  assert.ok(pkgKeys.some((k) => k.endsWith('@rolldown/binding-linux-x64-gnu')));
 });
 
 test('firestore.rules enforces global deny-by-default, UID-only /admins auth, and maps all 15 blueprint collections', () => {
