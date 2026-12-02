@@ -1,0 +1,396 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted allowlist record granting an authenticated user administrative access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["super_admin", "catalogue_admin", "reviewer"] },
+        "active": { "type": "boolean" },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["uid", "email", "role", "active", "grantedBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Authenticated user profile document isolated by owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["super_admin", "catalogue_admin", "reviewer", "viewer"] },
+        "status": { "type": "string", "enum": ["active", "pending", "suspended"] },
+        "preferredLocale": { "type": "string", "enum": ["en", "hi"] },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "preferredLocale", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Configurable top-level interior product category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "nameHi": { "type": "string", "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "description": { "type": "string", "maxLength": 500 },
+        "sortOrder": { "type": "number" },
+        "defaultSellingUnit": { "type": "string", "enum": ["roll", "panel", "sheet", "piece", "sqft", "rft"] },
+        "isArchived": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "name", "slug", "sortOrder", "defaultSellingUnit", "isArchived", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "Subcategory": {
+      "title": "Subcategory",
+      "description": "Configurable subcategory linked to a parent category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "nameHi": { "type": "string", "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "description": { "type": "string", "maxLength": 500 },
+        "sortOrder": { "type": "number" },
+        "isArchived": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "categoryId", "name", "slug", "sortOrder", "isArchived", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "Brand": {
+      "title": "Brand",
+      "description": "Interior decor brand or manufacturer label.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[A-Z0-9_\\-]+$" },
+        "originCountry": { "type": "string", "maxLength": 80 },
+        "website": { "type": "string", "maxLength": 300 },
+        "defaultSupplierId": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 500 },
+        "isArchived": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "name", "code", "isArchived", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Confidential supplier record restricted strictly to verified administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[A-Z0-9_\\-]+$" },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 254 },
+        "gstin": { "type": "string", "maxLength": 20 },
+        "city": { "type": "string", "maxLength": 100 },
+        "state": { "type": "string", "maxLength": 100 },
+        "paymentTerms": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "isArchived": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "name", "code", "isArchived", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "Catalogue": {
+      "title": "Catalogue",
+      "description": "Supplier PDF or physical catalogue metadata record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 50, "pattern": "^[A-Z0-9_\\-]+$" },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "brandId": { "type": "string", "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "editionYear": { "type": "number" },
+        "pageCount": { "type": "number" },
+        "sourcePdfStoragePath": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["draft", "active", "archived"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "title", "code", "status", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Canonical e-commerce-ready product document excluding confidential purchase price and supplier commercial terms.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_\\-\\.]+$" },
+        "supplierProductCode": { "type": "string", "maxLength": 80 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subcategoryId": { "type": "string", "maxLength": 128 },
+        "brandId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "catalogueId": { "type": "string", "maxLength": 128 },
+        "sourcePdfPageNumber": { "type": "number" },
+        "primaryImageRef": { "type": "string", "maxLength": 500 },
+        "additionalImageRefs": { "type": "array" },
+        "colour": { "type": "string", "maxLength": 80 },
+        "designPattern": { "type": "string", "maxLength": 120 },
+        "material": { "type": "string", "maxLength": 120 },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "length": { "type": "number" },
+        "thickness": { "type": "number" },
+        "coverageArea": { "type": "number" },
+        "measurementUnit": { "type": "string", "enum": ["mm", "cm", "m", "inch", "ft"] },
+        "sellingUnit": { "type": "string", "enum": ["roll", "panel", "sheet", "piece", "sqft", "rft"] },
+        "sellingPrice": { "type": "number" },
+        "mrp": { "type": "number" },
+        "gstRate": { "type": "number" },
+        "stockQuantity": { "type": "number" },
+        "minOrderQuantity": { "type": "number" },
+        "variantCount": { "type": "number" },
+        "searchTags": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "reviewed", "published", "archived"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "sku", "name", "categoryId", "sellingUnit", "status", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "ProductPrivatePricing": {
+      "title": "ProductPrivatePricing",
+      "description": "Confidential purchase price and supplier commercial terms stored in an isolated admin-only subcollection.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "purchasePrice": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR", "USD", "EUR"] },
+        "supplierDiscountPercent": { "type": "number" },
+        "confidentialNotes": { "type": "string", "maxLength": 1000 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["productId", "currency", "updatedBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "ProductVariant": {
+      "title": "ProductVariant",
+      "description": "Individual colour, finish, or dimension variant referencing a parent product.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "variantSku": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_\\-\\.]+$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "colour": { "type": "string", "maxLength": 80 },
+        "finish": { "type": "string", "maxLength": 80 },
+        "imageRef": { "type": "string", "maxLength": 500 },
+        "sellingPrice": { "type": "number" },
+        "mrp": { "type": "number" },
+        "stockQuantity": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "reviewed", "published", "archived"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "productId", "variantSku", "label", "status", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Reference metadata for private Cloud Storage objects. Never stores Base64 blobs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "namespace": { "type": "string", "enum": ["raw-pdfs", "extracted-images", "cropped-images", "optimized-web", "thumbnails", "exports"] },
+        "storagePath": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sizeBytes": { "type": "number" },
+        "sha256Hash": { "type": "string", "maxLength": 128 },
+        "widthPx": { "type": "number" },
+        "heightPx": { "type": "number" },
+        "linkedProductId": { "type": "string", "maxLength": 128 },
+        "linkedCatalogueId": { "type": "string", "maxLength": 128 },
+        "isImmutable": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "namespace", "storagePath", "fileName", "mimeType", "sizeBytes", "isImmutable", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "ImportJob": {
+      "title": "ImportJob",
+      "description": "Persistent job record for future Phase 1B Python worker PDF processing pipeline.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "catalogueId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "sourcePdfPath": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "status": { "type": "string", "enum": ["queued", "uploading", "uploaded", "processing", "paused", "review_required", "completed", "failed", "cancelled"] },
+        "totalPages": { "type": "number" },
+        "processedPages": { "type": "number" },
+        "checkpointPage": { "type": "number" },
+        "retryCount": { "type": "number" },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "errorMessage": { "type": "string", "maxLength": 1000 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "sourcePdfPath", "fileName", "status", "totalPages", "processedPages", "checkpointPage", "retryCount", "idempotencyKey", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "ImportItem": {
+      "title": "ImportItem",
+      "description": "Page-level or product-level candidate extracted by future Phase 1B worker.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pageNumber": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "extracted", "review_required", "approved", "rejected", "duplicate"] },
+        "extractedImageRef": { "type": "string", "maxLength": 500 },
+        "croppedImageRef": { "type": "string", "maxLength": 500 },
+        "linkedProductId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "jobId", "pageNumber", "status", "createdBy", "createdAt", "updatedAt", "schemaVersion"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only audit trail for administrative actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "actorUid", "actorEmail", "action", "entityType", "entityId", "summary", "createdAt", "schemaVersion"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Studio-wide configuration, localization defaults, and cost optimization quota thresholds.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "defaultLocale": { "type": "string", "enum": ["en", "hi"] },
+        "defaultPageSize": { "type": "number" },
+        "maxPdfSizeMb": { "type": "number" },
+        "maxImageSizeMb": { "type": "number" },
+        "dailyAiExtractionQuota": { "type": "number" },
+        "dailyReadAlertThreshold": { "type": "number" },
+        "enableDuplicateHashCheck": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "schemaVersion": { "type": "number" }
+      },
+      "required": ["id", "defaultLocale", "defaultPageSize", "maxPdfSizeMb", "maxImageSizeMb", "dailyAiExtractionQuota", "dailyReadAlertThreshold", "enableDuplicateHashCheck", "updatedBy", "createdAt", "updatedAt", "schemaVersion"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin role allowlist records."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profile records with strict owner/admin PII isolation."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Configurable top-level product categories."
+    },
+    "/subcategories/{subcategoryId}": {
+      "schema": { "$ref": "#/entities/Subcategory" },
+      "description": "Configurable subcategories linked to parent categories."
+    },
+    "/brands/{brandId}": {
+      "schema": { "$ref": "#/entities/Brand" },
+      "description": "Interior decor brands."
+    },
+    "/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/Supplier" },
+      "description": "Confidential supplier contacts and commercial details (admin-only)."
+    },
+    "/catalogues/{catalogueId}": {
+      "schema": { "$ref": "#/entities/Catalogue" },
+      "description": "Supplier catalogue metadata documents."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Canonical e-commerce-ready product catalog documents (excludes purchase prices)."
+    },
+    "/products/{productId}/privatePricing/{pricingId}": {
+      "schema": { "$ref": "#/entities/ProductPrivatePricing" },
+      "description": "Isolated confidential purchase pricing and supplier commercial terms."
+    },
+    "/productVariants/{variantId}": {
+      "schema": { "$ref": "#/entities/ProductVariant" },
+      "description": "Product variant records referencing parent products."
+    },
+    "/mediaAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Cloud Storage media object references and metadata."
+    },
+    "/importJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/ImportJob" },
+      "description": "Persistent PDF import job state records for Phase 1B worker."
+    },
+    "/importItems/{itemId}": {
+      "schema": { "$ref": "#/entities/ImportItem" },
+      "description": "Individual extracted items linked to an import job."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only administrative audit logs."
+    },
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Studio configuration and cost optimization limits."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Walldecor99 Catalogue Studio",
+  "description": "Production-oriented interior design catalogue administration studio for managing supplier catalogues, products, categories, suppliers, brands, and scalable Firebase architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

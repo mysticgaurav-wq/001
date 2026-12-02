@@ -1,0 +1,773 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // 0. GLOBAL SAFETY NET (Deny-by-default)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // 1. REUSABLE HARDENED PRIMITIVES
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapSuperAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'aravavin@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapSuperAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['super_admin', 'catalogue_admin', 'reviewer']
+      );
+    }
+
+    function isSuperAdmin() {
+      return isBootstrapSuperAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin'
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || data[key] == null || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isSafeImageRef(val) {
+      return val is string &&
+        val.size() <= 500 &&
+        !val.matches('^data:.*') &&
+        !val.matches('^javascript:.*');
+    }
+
+    function isOptionalImageRef(data, key) {
+      return !(key in data) || data[key] == null || data[key] == '' || isSafeImageRef(data[key]);
+    }
+
+    function isValidSellingUnit(u) {
+      return u in ['roll', 'panel', 'sheet', 'piece', 'sqft', 'rft'];
+    }
+
+    function isValidMeasurementUnit(u) {
+      return u in ['mm', 'cm', 'm', 'inch', 'ft'];
+    }
+
+    function isValidProductStatus(s) {
+      return s in ['draft', 'reviewed', 'published', 'archived'];
+    }
+
+    function isValidImportJobStatus(s) {
+      return s in ['queued', 'uploading', 'uploaded', 'processing', 'paused', 'review_required', 'completed', 'failed', 'cancelled'];
+    }
+
+    function hasValidCreateTimestamps(data) {
+      return data.createdAt == request.time && data.updatedAt == request.time;
+    }
+
+    function hasValidUpdateTimestamps(data, prev) {
+      return data.createdAt == prev.createdAt && data.updatedAt == request.time;
+    }
+
+    // =========================================================================
+    // 2. ENTITY VALIDATION BLUEPRINTS (Called on BOTH create and update)
+    // =========================================================================
+
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'active', 'grantedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'active', 'grantedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.uid == adminUid &&
+        isValidId(data.uid) &&
+        isNonEmptyString(data.email, 254) &&
+        data.role in ['super_admin', 'catalogue_admin', 'reviewer'] &&
+        data.active is bool &&
+        isNonEmptyString(data.grantedBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'preferredLocale', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'status', 'preferredLocale', 'lastLoginAt', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        isNonEmptyString(data.email, 254) &&
+        isNonEmptyString(data.displayName, 120) &&
+        isOptionalString(data, 'photoUrl', 500) &&
+        data.role in ['super_admin', 'catalogue_admin', 'reviewer', 'viewer'] &&
+        data.status in ['active', 'pending', 'suspended'] &&
+        data.preferredLocale in ['en', 'hi'] &&
+        (!('lastLoginAt' in data) || data.lastLoginAt == null || data.lastLoginAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'sortOrder', 'defaultSellingUnit', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'name', 'nameHi', 'slug', 'description', 'sortOrder', 'defaultSellingUnit', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == categoryId &&
+        isValidId(data.id) &&
+        isNonEmptyString(data.name, 100) &&
+        isOptionalString(data, 'nameHi', 120) &&
+        isNonEmptyString(data.slug, 100) && data.slug.matches('^[a-z0-9\\-]+$') &&
+        isOptionalString(data, 'description', 500) &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        isValidSellingUnit(data.defaultSellingUnit) &&
+        data.isArchived is bool &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidSubcategory(data, subcategoryId) {
+      return data.keys().hasAll(['id', 'categoryId', 'name', 'slug', 'sortOrder', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'categoryId', 'name', 'nameHi', 'slug', 'description', 'sortOrder', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == subcategoryId &&
+        isValidId(data.id) &&
+        isValidId(data.categoryId) &&
+        isNonEmptyString(data.name, 100) &&
+        isOptionalString(data, 'nameHi', 120) &&
+        isNonEmptyString(data.slug, 100) && data.slug.matches('^[a-z0-9\\-]+$') &&
+        isOptionalString(data, 'description', 500) &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.isArchived is bool &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidBrand(data, brandId) {
+      return data.keys().hasAll(['id', 'name', 'code', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'name', 'code', 'originCountry', 'website', 'defaultSupplierId', 'description', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == brandId &&
+        isValidId(data.id) &&
+        isNonEmptyString(data.name, 120) &&
+        isNonEmptyString(data.code, 40) && data.code.matches('^[A-Z0-9_\\-]+$') &&
+        isOptionalString(data, 'originCountry', 80) &&
+        isOptionalString(data, 'website', 300) &&
+        isOptionalString(data, 'defaultSupplierId', 128) &&
+        isOptionalString(data, 'description', 500) &&
+        data.isArchived is bool &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidSupplier(data, supplierId) {
+      return data.keys().hasAll(['id', 'name', 'code', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'name', 'code', 'contactPerson', 'phone', 'email', 'gstin', 'city', 'state', 'paymentTerms', 'notes', 'isArchived', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == supplierId &&
+        isValidId(data.id) &&
+        isNonEmptyString(data.name, 140) &&
+        isNonEmptyString(data.code, 40) && data.code.matches('^[A-Z0-9_\\-]+$') &&
+        isOptionalString(data, 'contactPerson', 120) &&
+        isOptionalString(data, 'phone', 32) &&
+        isOptionalString(data, 'email', 254) &&
+        isOptionalString(data, 'gstin', 20) &&
+        isOptionalString(data, 'city', 100) &&
+        isOptionalString(data, 'state', 100) &&
+        isOptionalString(data, 'paymentTerms', 200) &&
+        isOptionalString(data, 'notes', 1000) &&
+        data.isArchived is bool &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidCatalogue(data, catalogueId) {
+      return data.keys().hasAll(['id', 'title', 'code', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'title', 'code', 'supplierId', 'brandId', 'categoryId', 'editionYear', 'pageCount', 'sourcePdfStoragePath', 'status', 'notes', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == catalogueId &&
+        isValidId(data.id) &&
+        isNonEmptyString(data.title, 160) &&
+        isNonEmptyString(data.code, 50) && data.code.matches('^[A-Z0-9_\\-]+$') &&
+        isOptionalString(data, 'supplierId', 128) &&
+        isOptionalString(data, 'brandId', 128) &&
+        isOptionalString(data, 'categoryId', 128) &&
+        isOptionalNumber(data, 'editionYear', 1990, 2100) &&
+        isOptionalNumber(data, 'pageCount', 0, 5000) &&
+        isOptionalString(data, 'sourcePdfStoragePath', 500) &&
+        data.status in ['draft', 'active', 'archived'] &&
+        isOptionalString(data, 'notes', 1000) &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidProduct(data, productId) {
+      return data.keys().hasAll(['id', 'sku', 'name', 'categoryId', 'sellingUnit', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly([
+          'id', 'sku', 'supplierProductCode', 'name', 'description',
+          'categoryId', 'subcategoryId', 'brandId', 'supplierId', 'catalogueId',
+          'sourcePdfPageNumber', 'primaryImageRef', 'additionalImageRefs',
+          'colour', 'designPattern', 'material',
+          'width', 'height', 'length', 'thickness', 'coverageArea',
+          'measurementUnit', 'sellingUnit',
+          'sellingPrice', 'mrp', 'gstRate', 'stockQuantity', 'minOrderQuantity',
+          'variantCount', 'searchTags', 'status',
+          'createdBy', 'createdAt', 'updatedAt', 'schemaVersion'
+        ]) &&
+        data.id == productId &&
+        isValidId(data.id) &&
+        isNonEmptyString(data.sku, 64) && data.sku.matches('^[A-Za-z0-9_\\-\\.]+$') &&
+        isOptionalString(data, 'supplierProductCode', 80) &&
+        isNonEmptyString(data.name, 200) &&
+        isOptionalString(data, 'description', 2000) &&
+        isValidId(data.categoryId) &&
+        isOptionalString(data, 'subcategoryId', 128) &&
+        isOptionalString(data, 'brandId', 128) &&
+        isOptionalString(data, 'supplierId', 128) &&
+        isOptionalString(data, 'catalogueId', 128) &&
+        isOptionalNumber(data, 'sourcePdfPageNumber', 1, 5000) &&
+        isOptionalImageRef(data, 'primaryImageRef') &&
+        (!('additionalImageRefs' in data) || data.additionalImageRefs == null || (
+          data.additionalImageRefs is list &&
+          data.additionalImageRefs.size() <= 12 &&
+          (data.additionalImageRefs.size() == 0 || isSafeImageRef(data.additionalImageRefs[0]))
+        )) &&
+        isOptionalString(data, 'colour', 80) &&
+        isOptionalString(data, 'designPattern', 120) &&
+        isOptionalString(data, 'material', 120) &&
+        isOptionalNumber(data, 'width', 0, 100000) &&
+        isOptionalNumber(data, 'height', 0, 100000) &&
+        isOptionalNumber(data, 'length', 0, 100000) &&
+        isOptionalNumber(data, 'thickness', 0, 10000) &&
+        isOptionalNumber(data, 'coverageArea', 0, 100000) &&
+        (!('measurementUnit' in data) || data.measurementUnit == null || isValidMeasurementUnit(data.measurementUnit)) &&
+        isValidSellingUnit(data.sellingUnit) &&
+        isOptionalNumber(data, 'sellingPrice', 0, 100000000) &&
+        isOptionalNumber(data, 'mrp', 0, 100000000) &&
+        isOptionalNumber(data, 'gstRate', 0, 28) &&
+        isOptionalNumber(data, 'stockQuantity', 0, 10000000) &&
+        isOptionalNumber(data, 'minOrderQuantity', 1, 1000000) &&
+        isOptionalNumber(data, 'variantCount', 0, 500) &&
+        (!('searchTags' in data) || data.searchTags == null || (
+          data.searchTags is list &&
+          data.searchTags.size() <= 20 &&
+          (data.searchTags.size() == 0 || (data.searchTags[0] is string && data.searchTags[0].size() <= 40))
+        )) &&
+        isValidProductStatus(data.status) &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidPrivatePricing(data, productId) {
+      return data.keys().hasAll(['productId', 'currency', 'updatedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['productId', 'supplierId', 'purchasePrice', 'currency', 'supplierDiscountPercent', 'confidentialNotes', 'updatedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.productId == productId &&
+        isValidId(data.productId) &&
+        isOptionalString(data, 'supplierId', 128) &&
+        isOptionalNumber(data, 'purchasePrice', 0, 100000000) &&
+        data.currency in ['INR', 'USD', 'EUR'] &&
+        isOptionalNumber(data, 'supplierDiscountPercent', 0, 100) &&
+        isOptionalString(data, 'confidentialNotes', 1000) &&
+        isNonEmptyString(data.updatedBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidProductVariant(data, variantId) {
+      return data.keys().hasAll(['id', 'productId', 'variantSku', 'label', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'productId', 'variantSku', 'label', 'colour', 'finish', 'imageRef', 'sellingPrice', 'mrp', 'stockQuantity', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == variantId &&
+        isValidId(data.id) &&
+        isValidId(data.productId) &&
+        isNonEmptyString(data.variantSku, 64) && data.variantSku.matches('^[A-Za-z0-9_\\-\\.]+$') &&
+        isNonEmptyString(data.label, 120) &&
+        isOptionalString(data, 'colour', 80) &&
+        isOptionalString(data, 'finish', 80) &&
+        isOptionalImageRef(data, 'imageRef') &&
+        isOptionalNumber(data, 'sellingPrice', 0, 100000000) &&
+        isOptionalNumber(data, 'mrp', 0, 100000000) &&
+        isOptionalNumber(data, 'stockQuantity', 0, 10000000) &&
+        isValidProductStatus(data.status) &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidMediaAsset(data, assetId) {
+      return data.keys().hasAll(['id', 'namespace', 'storagePath', 'fileName', 'mimeType', 'sizeBytes', 'isImmutable', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'namespace', 'storagePath', 'fileName', 'mimeType', 'sizeBytes', 'sha256Hash', 'widthPx', 'heightPx', 'linkedProductId', 'linkedCatalogueId', 'isImmutable', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == assetId &&
+        isValidId(data.id) &&
+        data.namespace in ['raw-pdfs', 'extracted-images', 'cropped-images', 'optimized-web', 'thumbnails', 'exports'] &&
+        isNonEmptyString(data.storagePath, 500) &&
+        isNonEmptyString(data.fileName, 240) &&
+        isNonEmptyString(data.mimeType, 100) &&
+        data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 200000000 &&
+        isOptionalString(data, 'sha256Hash', 128) &&
+        isOptionalNumber(data, 'widthPx', 0, 50000) &&
+        isOptionalNumber(data, 'heightPx', 0, 50000) &&
+        isOptionalString(data, 'linkedProductId', 128) &&
+        isOptionalString(data, 'linkedCatalogueId', 128) &&
+        data.isImmutable is bool &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidImportJob(data, jobId) {
+      return data.keys().hasAll(['id', 'sourcePdfPath', 'fileName', 'status', 'totalPages', 'processedPages', 'checkpointPage', 'retryCount', 'idempotencyKey', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'catalogueId', 'supplierId', 'sourcePdfPath', 'fileName', 'status', 'totalPages', 'processedPages', 'checkpointPage', 'retryCount', 'idempotencyKey', 'errorMessage', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == jobId &&
+        isValidId(data.id) &&
+        isOptionalString(data, 'catalogueId', 128) &&
+        isOptionalString(data, 'supplierId', 128) &&
+        isNonEmptyString(data.sourcePdfPath, 500) &&
+        isNonEmptyString(data.fileName, 240) &&
+        isValidImportJobStatus(data.status) &&
+        data.totalPages is number && data.totalPages >= 0 && data.totalPages <= 5000 &&
+        data.processedPages is number && data.processedPages >= 0 && data.processedPages <= 5000 &&
+        data.checkpointPage is number && data.checkpointPage >= 0 && data.checkpointPage <= 5000 &&
+        data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 20 &&
+        isNonEmptyString(data.idempotencyKey, 128) &&
+        isOptionalString(data, 'errorMessage', 1000) &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidImportItem(data, itemId) {
+      return data.keys().hasAll(['id', 'jobId', 'pageNumber', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'jobId', 'pageNumber', 'status', 'extractedImageRef', 'croppedImageRef', 'linkedProductId', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == itemId &&
+        isValidId(data.id) &&
+        isValidId(data.jobId) &&
+        data.pageNumber is number && data.pageNumber >= 1 && data.pageNumber <= 5000 &&
+        data.status in ['pending', 'extracted', 'review_required', 'approved', 'rejected', 'duplicate'] &&
+        isOptionalImageRef(data, 'extractedImageRef') &&
+        isOptionalImageRef(data, 'croppedImageRef') &&
+        isOptionalString(data, 'linkedProductId', 128) &&
+        isNonEmptyString(data.createdBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt', 'schemaVersion']) &&
+        data.id == logId &&
+        isValidId(data.id) &&
+        data.actorUid == request.auth.uid &&
+        isNonEmptyString(data.actorEmail, 254) &&
+        isNonEmptyString(data.action, 80) &&
+        isNonEmptyString(data.entityType, 60) &&
+        isNonEmptyString(data.entityId, 128) &&
+        isNonEmptyString(data.summary, 400) &&
+        data.createdAt == request.time &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    function isValidAppSettings(data, settingId) {
+      return data.keys().hasAll(['id', 'defaultLocale', 'defaultPageSize', 'maxPdfSizeMb', 'maxImageSizeMb', 'dailyAiExtractionQuota', 'dailyReadAlertThreshold', 'enableDuplicateHashCheck', 'updatedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.keys().hasOnly(['id', 'defaultLocale', 'defaultPageSize', 'maxPdfSizeMb', 'maxImageSizeMb', 'dailyAiExtractionQuota', 'dailyReadAlertThreshold', 'enableDuplicateHashCheck', 'updatedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
+        data.id == settingId &&
+        isValidId(data.id) &&
+        data.defaultLocale in ['en', 'hi'] &&
+        data.defaultPageSize is number && data.defaultPageSize >= 5 && data.defaultPageSize <= 100 &&
+        data.maxPdfSizeMb is number && data.maxPdfSizeMb >= 1 && data.maxPdfSizeMb <= 500 &&
+        data.maxImageSizeMb is number && data.maxImageSizeMb >= 1 && data.maxImageSizeMb <= 50 &&
+        data.dailyAiExtractionQuota is number && data.dailyAiExtractionQuota >= 0 && data.dailyAiExtractionQuota <= 100000 &&
+        data.dailyReadAlertThreshold is number && data.dailyReadAlertThreshold >= 100 && data.dailyReadAlertThreshold <= 10000000 &&
+        data.enableDuplicateHashCheck is bool &&
+        isNonEmptyString(data.updatedBy, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
+    }
+
+    // =========================================================================
+    // 3. COLLECTION SECURITY RULES (All 15 Collections Mapped)
+    // =========================================================================
+
+    // Trusted Admin Allowlist (Super-admin managed only)
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() && isValidId(adminUid) && (request.auth.uid == adminUid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        isValidAdminRecord(incoming(), adminUid) &&
+        hasValidCreateTimestamps(incoming()) &&
+        incoming().grantedBy == request.auth.uid &&
+        isSuperAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        isValidAdminRecord(incoming(), adminUid) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().uid == existing().uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'grantedBy', 'updatedAt']) &&
+        isSuperAdmin();
+      allow delete: if isSuperAdmin() && isValidId(adminUid) && request.auth.uid != adminUid;
+    }
+
+    // User Profiles (Strict PII isolation; zero self-privilege escalation)
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUser(incoming(), userId) &&
+        hasValidCreateTimestamps(incoming()) && (
+          (request.auth.uid == userId && incoming().role == 'viewer' && incoming().status == 'pending') ||
+          isSuperAdmin()
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUser(incoming(), userId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().uid == existing().uid && (
+          (request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'preferredLocale', 'lastLoginAt', 'updatedAt'])) ||
+          (isSuperAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'role', 'status', 'preferredLocale', 'lastLoginAt', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Configurable Product Categories
+    match /categories/{categoryId} {
+      allow get: if isAdmin() && isValidId(categoryId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(categoryId) &&
+        isValidCategory(incoming(), categoryId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(categoryId) &&
+        isValidCategory(incoming(), categoryId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameHi', 'slug', 'description', 'defaultSellingUnit', 'sortOrder', 'isArchived', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isArchived', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+
+    // Configurable Subcategories (Parent category existence verified on create)
+    match /subcategories/{subcategoryId} {
+      allow get: if isAdmin() && isValidId(subcategoryId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(subcategoryId) &&
+        isValidSubcategory(incoming(), subcategoryId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/categories/$(incoming().categoryId));
+      allow update: if isVerifiedUser() &&
+        isValidId(subcategoryId) &&
+        isValidSubcategory(incoming(), subcategoryId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().categoryId == existing().categoryId &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameHi', 'slug', 'description', 'sortOrder', 'isArchived', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isArchived', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+
+    // Brands
+    match /brands/{brandId} {
+      allow get: if isAdmin() && isValidId(brandId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(brandId) &&
+        isValidBrand(incoming(), brandId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(brandId) &&
+        isValidBrand(incoming(), brandId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'originCountry', 'website', 'defaultSupplierId', 'description', 'isArchived', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Confidential Suppliers (Strictly Admin-Only)
+    match /suppliers/{supplierId} {
+      allow get: if isAdmin() && isValidId(supplierId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(supplierId) &&
+        isValidSupplier(incoming(), supplierId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(supplierId) &&
+        isValidSupplier(incoming(), supplierId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'contactPerson', 'phone', 'email', 'gstin', 'city', 'state', 'paymentTerms', 'notes', 'isArchived', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Supplier Catalogues Metadata
+    match /catalogues/{catalogueId} {
+      allow get: if isAdmin() && isValidId(catalogueId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(catalogueId) &&
+        isValidCatalogue(incoming(), catalogueId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(catalogueId) &&
+        isValidCatalogue(incoming(), catalogueId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'code', 'supplierId', 'brandId', 'categoryId', 'editionYear', 'pageCount', 'sourcePdfStoragePath', 'status', 'notes', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Canonical Products (No purchase prices or confidential supplier terms)
+    match /products/{productId} {
+      allow get: if isAdmin() && isValidId(productId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/categories/$(incoming().categoryId));
+      allow update: if isVerifiedUser() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'sku', 'supplierProductCode', 'name', 'description',
+            'categoryId', 'subcategoryId', 'brandId', 'supplierId', 'catalogueId',
+            'sourcePdfPageNumber', 'primaryImageRef', 'additionalImageRefs',
+            'colour', 'designPattern', 'material',
+            'width', 'height', 'length', 'thickness', 'coverageArea',
+            'measurementUnit', 'sellingUnit',
+            'sellingPrice', 'mrp', 'gstRate', 'stockQuantity', 'minOrderQuantity',
+            'variantCount', 'searchTags', 'status', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      // Confidential Purchase Pricing Subcollection (Isolated from future public product reads)
+      match /privatePricing/{pricingId} {
+        allow get: if isAdmin() && isValidId(productId) && isValidId(pricingId);
+        allow list: if isAdmin() && isValidId(productId);
+        allow create: if isVerifiedUser() &&
+          isValidId(productId) &&
+          isValidId(pricingId) &&
+          isValidPrivatePricing(incoming(), productId) &&
+          incoming().updatedBy == request.auth.uid &&
+          hasValidCreateTimestamps(incoming()) &&
+          isAdmin() &&
+          existsAfter(/databases/$(database)/documents/products/$(productId));
+        allow update: if isVerifiedUser() &&
+          isValidId(productId) &&
+          isValidId(pricingId) &&
+          isValidPrivatePricing(incoming(), productId) &&
+          incoming().productId == existing().productId &&
+          incoming().updatedBy == request.auth.uid &&
+          hasValidUpdateTimestamps(incoming(), existing()) &&
+          isAdmin() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['supplierId', 'purchasePrice', 'currency', 'supplierDiscountPercent', 'confidentialNotes', 'updatedBy', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    // Product Variants
+    match /productVariants/{variantId} {
+      allow get: if isAdmin() && isValidId(variantId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(variantId) &&
+        isValidProductVariant(incoming(), variantId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/products/$(incoming().productId));
+      allow update: if isVerifiedUser() &&
+        isValidId(variantId) &&
+        isValidProductVariant(incoming(), variantId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().productId == existing().productId &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['variantSku', 'label', 'colour', 'finish', 'imageRef', 'sellingPrice', 'mrp', 'stockQuantity', 'status', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(variantId);
+    }
+
+    // Media Assets Reference Index
+    match /mediaAssets/{assetId} {
+      allow get: if isAdmin() && isValidId(assetId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(assetId) &&
+        isValidMediaAsset(incoming(), assetId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(assetId) &&
+        isValidMediaAsset(incoming(), assetId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().storagePath == existing().storagePath &&
+        incoming().isImmutable == existing().isImmutable &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['linkedProductId', 'linkedCatalogueId', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(assetId) && existing().isImmutable == false;
+    }
+
+    // Future Phase 1B PDF Import Jobs (Terminal State Locking enforced)
+    match /importJobs/{jobId} {
+      allow get: if isAdmin() && isValidId(jobId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(jobId) &&
+        isValidImportJob(incoming(), jobId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        incoming().status in ['queued', 'uploading'] &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(jobId) &&
+        isValidImportJob(incoming(), jobId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().idempotencyKey == existing().idempotencyKey &&
+        incoming().createdBy == existing().createdBy && (
+          (!(existing().status in ['completed', 'failed', 'cancelled']) && isAdmin()) ||
+          isSuperAdmin()
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'totalPages', 'processedPages', 'checkpointPage', 'retryCount', 'errorMessage', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Future Phase 1B PDF Import Items
+    match /importItems/{itemId} {
+      allow get: if isAdmin() && isValidId(itemId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(itemId) &&
+        isValidImportItem(incoming(), itemId) &&
+        incoming().createdBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/importJobs/$(incoming().jobId));
+      allow update: if isVerifiedUser() &&
+        isValidId(itemId) &&
+        isValidImportItem(incoming(), itemId) &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().jobId == existing().jobId &&
+        incoming().createdBy == existing().createdBy &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'croppedImageRef', 'linkedProductId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Immutable Append-Only Audit Logs
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidAuditLog(incoming(), logId) &&
+        isAdmin();
+      allow update, delete: if false;
+    }
+
+    // Studio App Settings & Cost Quotas
+    match /appSettings/{settingId} {
+      allow get: if isAdmin() && isValidId(settingId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(settingId) &&
+        isValidAppSettings(incoming(), settingId) &&
+        incoming().updatedBy == request.auth.uid &&
+        hasValidCreateTimestamps(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(settingId) &&
+        isValidAppSettings(incoming(), settingId) &&
+        incoming().id == existing().id &&
+        incoming().updatedBy == request.auth.uid &&
+        hasValidUpdateTimestamps(incoming(), existing()) &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['defaultLocale', 'defaultPageSize', 'maxPdfSizeMb', 'maxImageSizeMb', 'dailyAiExtractionQuota', 'dailyReadAlertThreshold', 'enableDuplicateHashCheck', 'updatedBy', 'updatedAt']);
+      allow delete: if false;
+    }
+  }
+}

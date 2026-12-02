@@ -1,0 +1,112 @@
+rules_version = '2';
+
+// Walldecor99 Catalogue Studio — Cloud Storage Security Rules
+// Deny-by-default private namespaces with strict MIME, size, and immutability guards.
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global deny-by-default safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapSuperAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'aravavin@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapSuperAdmin() || (
+        isVerifiedUser() &&
+        firestore.exists(/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)) &&
+        firestore.get(/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isValidObjectSegment(segment) {
+      return segment.size() >= 1 && segment.size() <= 180 && segment.matches('^[a-zA-Z0-9_\\-\\.]+$');
+    }
+
+    function isAllowedImage() {
+      return request.resource != null &&
+        request.resource.size <= 25 * 1024 * 1024 &&
+        request.resource.contentType.matches('^image/(jpeg|png|webp|avif)$');
+    }
+
+    function isAllowedPdf() {
+      return request.resource != null &&
+        request.resource.size <= 150 * 1024 * 1024 &&
+        request.resource.contentType == 'application/pdf';
+    }
+
+    function isAllowedExport() {
+      return request.resource != null &&
+        request.resource.size <= 50 * 1024 * 1024 &&
+        request.resource.contentType in ['application/json', 'text/csv', 'application/zip'];
+    }
+
+    // 1. Original Supplier PDFs — Private & Immutable (create-only, no overwrite)
+    match /raw-pdfs/{supplierId}/{catalogueId}/{fileName} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidObjectSegment(supplierId) &&
+        isValidObjectSegment(catalogueId) &&
+        isValidObjectSegment(fileName) &&
+        isAllowedPdf();
+      allow update, delete: if false;
+    }
+
+    // 2. Original Extracted Images — Private & Immutable (create-only)
+    match /extracted-images/{jobId}/{fileName} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidObjectSegment(jobId) &&
+        isValidObjectSegment(fileName) &&
+        isAllowedImage();
+      allow update, delete: if false;
+    }
+
+    // 3. Cropped Product Images — Admin-only private workspace
+    match /cropped-images/{productId}/{fileName} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidObjectSegment(productId) &&
+        isValidObjectSegment(fileName) &&
+        isAllowedImage();
+      allow delete: if isAdmin();
+    }
+
+    // 4. Optimized Web Images — Admin-only in Phase 1A (future CDN public read in Phase 2)
+    match /optimized-web/{productId}/{fileName} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidObjectSegment(productId) &&
+        isValidObjectSegment(fileName) &&
+        isAllowedImage();
+      allow delete: if isAdmin();
+    }
+
+    // 5. Thumbnails — Admin-only in Phase 1A
+    match /thumbnails/{productId}/{fileName} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidObjectSegment(productId) &&
+        isValidObjectSegment(fileName) &&
+        isAllowedImage();
+      allow delete: if isAdmin();
+    }
+
+    // 6. Export Files — Strictly private admin exports
+    match /exports/{exportId}/{fileName} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidObjectSegment(exportId) &&
+        isValidObjectSegment(fileName) &&
+        isAllowedExport();
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+  }
+}
