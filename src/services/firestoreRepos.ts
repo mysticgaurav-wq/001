@@ -1,6 +1,5 @@
 import {
   collection,
-  deleteDoc,
   doc,
   getCountFromServer,
   getDoc,
@@ -772,192 +771,70 @@ export const productsRepo = {
     }
   },
 
+  /**
+   * Canonical server-side product creation (Express API + Firebase Admin SDK transaction).
+   * Direct client Firestore writes to /products, /privatePricing, and /productVariants are denied.
+   */
   async createWithPrivatePricing(
     productInput: Parameters<typeof productInputSchema.parse>[0],
     privatePricingInput: Parameters<typeof privatePricingInputSchema.parse>[0],
-    actor: ActorInfo,
+    _actor: ActorInfo,
+    idempotencyKey?: string,
   ): Promise<string> {
-    // 1. Mandatory server-side validation before Firestore write
-    const verified = await apiClient.validateProduct({
-      product: productInput,
-      privatePricing: privatePricingInput,
-    });
-    const cleanProduct = productInputSchema.parse(verified.product);
-    const cleanPricing = privatePricingInputSchema.parse(verified.privatePricing ?? privatePricingInput);
-
-    const productId = generateId('prd');
-    const path = `products/${productId}`;
-
-    try {
-      const batch = writeBatch(db);
-      const productRef = doc(db, 'products', productId);
-      const pricingRef = doc(db, 'products', productId, 'privatePricing', 'pricing');
-
-      batch.set(productRef, {
-        id: productId,
-        ...cleanProduct,
-        variantCount: 0,
-        createdBy: actor.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        schemaVersion: SCHEMA_VERSION,
-      });
-
-      batch.set(pricingRef, {
-        productId,
-        supplierId: cleanPricing.supplierId ?? cleanProduct.supplierId ?? null,
-        purchasePrice: cleanPricing.purchasePrice,
-        currency: cleanPricing.currency,
-        supplierDiscountPercent: cleanPricing.supplierDiscountPercent,
-        confidentialNotes: cleanPricing.confidentialNotes,
-        updatedBy: actor.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        schemaVersion: SCHEMA_VERSION,
-      });
-
-      await batch.commit();
-      await appendAuditLog(
-        actor,
-        'product.create',
-        'product',
-        productId,
-        `Created product ${cleanProduct.sku} — ${cleanProduct.name} (${cleanProduct.status})`,
-      );
-      return productId;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    const cleanProduct = productInputSchema.parse(productInput);
+    const cleanPricing = privatePricingInputSchema.parse(privatePricingInput);
+    const result = await apiClient.createProduct(
+      {
+        product: cleanProduct,
+        privatePricing: cleanPricing,
+      },
+      idempotencyKey ?? generateId('idem'),
+    );
+    return result.productId;
   },
 
   async updateWithPrivatePricing(
     productId: string,
     productInput: Parameters<typeof productInputSchema.parse>[0],
     privatePricingInput: Parameters<typeof privatePricingInputSchema.parse>[0],
-    hasExistingPricing: boolean,
-    actor: ActorInfo,
+    _hasExistingPricing: boolean,
+    _actor: ActorInfo,
   ): Promise<void> {
-    const verified = await apiClient.validateProduct({
-      product: productInput,
-      privatePricing: privatePricingInput,
+    const cleanProduct = productInputSchema.parse(productInput);
+    const cleanPricing = privatePricingInputSchema.parse(privatePricingInput);
+    await apiClient.updateProduct(productId, {
+      product: cleanProduct,
+      privatePricing: cleanPricing,
     });
-    const cleanProduct = productInputSchema.parse(verified.product);
-    const cleanPricing = privatePricingInputSchema.parse(verified.privatePricing ?? privatePricingInput);
+  },
 
-    const path = `products/${productId}`;
-    try {
-      const batch = writeBatch(db);
-      const productRef = doc(db, 'products', productId);
-      const pricingRef = doc(db, 'products', productId, 'privatePricing', 'pricing');
-
-      batch.update(productRef, {
-        sku: cleanProduct.sku,
-        supplierProductCode: cleanProduct.supplierProductCode,
-        name: cleanProduct.name,
-        description: cleanProduct.description,
-        categoryId: cleanProduct.categoryId,
-        subcategoryId: cleanProduct.subcategoryId,
-        brandId: cleanProduct.brandId,
-        supplierId: cleanProduct.supplierId,
-        catalogueId: cleanProduct.catalogueId,
-        sourcePdfPageNumber: cleanProduct.sourcePdfPageNumber,
-        primaryImageRef: cleanProduct.primaryImageRef,
-        additionalImageRefs: cleanProduct.additionalImageRefs,
-        colour: cleanProduct.colour,
-        designPattern: cleanProduct.designPattern,
-        material: cleanProduct.material,
-        width: cleanProduct.width,
-        height: cleanProduct.height,
-        length: cleanProduct.length,
-        thickness: cleanProduct.thickness,
-        coverageArea: cleanProduct.coverageArea,
-        measurementUnit: cleanProduct.measurementUnit,
-        sellingUnit: cleanProduct.sellingUnit,
-        sellingPrice: cleanProduct.sellingPrice,
-        mrp: cleanProduct.mrp,
-        gstRate: cleanProduct.gstRate,
-        stockQuantity: cleanProduct.stockQuantity,
-        minOrderQuantity: cleanProduct.minOrderQuantity,
-        searchTags: cleanProduct.searchTags,
-        status: cleanProduct.status,
-        updatedAt: serverTimestamp(),
-      });
-
-      if (hasExistingPricing) {
-        batch.update(pricingRef, {
-          supplierId: cleanPricing.supplierId ?? cleanProduct.supplierId ?? null,
-          purchasePrice: cleanPricing.purchasePrice,
-          currency: cleanPricing.currency,
-          supplierDiscountPercent: cleanPricing.supplierDiscountPercent,
-          confidentialNotes: cleanPricing.confidentialNotes,
-          updatedBy: actor.uid,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(pricingRef, {
-          productId,
-          supplierId: cleanPricing.supplierId ?? cleanProduct.supplierId ?? null,
-          purchasePrice: cleanPricing.purchasePrice,
-          currency: cleanPricing.currency,
-          supplierDiscountPercent: cleanPricing.supplierDiscountPercent,
-          confidentialNotes: cleanPricing.confidentialNotes,
-          updatedBy: actor.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-          schemaVersion: SCHEMA_VERSION,
-        });
-      }
-
-      await batch.commit();
-      await appendAuditLog(
-        actor,
-        'product.update',
-        'product',
-        productId,
-        `Updated product ${cleanProduct.sku} — ${cleanProduct.name} (${cleanProduct.status})`,
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+  async updateStatus(
+    productId: string,
+    status: ProductStatus,
+    reason?: string | null,
+  ): Promise<void> {
+    await apiClient.updateProductStatus(productId, {
+      status,
+      reason: reason ?? null,
+    });
   },
 
   async createVariant(
     input: Parameters<typeof productVariantInputSchema.parse>[0],
-    actor: ActorInfo,
+    _actor: ActorInfo,
+    idempotencyKey?: string,
   ): Promise<string> {
     const clean = productVariantInputSchema.parse(input);
-    const id = generateId('var');
-    const path = `productVariants/${id}`;
-    try {
-      await setDoc(doc(db, 'productVariants', id), {
-        id,
-        ...clean,
-        createdBy: actor.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        schemaVersion: SCHEMA_VERSION,
-      });
-      await appendAuditLog(
-        actor,
-        'variant.create',
-        'productVariant',
-        id,
-        `Added variant ${clean.variantSku} (${clean.label})`,
-      );
-      return id;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
-    }
+    const result = await apiClient.createProductVariant(
+      clean.productId,
+      clean,
+      idempotencyKey ?? generateId('varidem'),
+    );
+    return result.variantId;
   },
 
-  async deleteVariant(variantId: string, actor: ActorInfo): Promise<void> {
-    const path = `productVariants/${variantId}`;
-    try {
-      await deleteDoc(doc(db, 'productVariants', variantId));
-      await appendAuditLog(actor, 'variant.delete', 'productVariant', variantId, `Removed variant ${variantId}`);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+  async deleteVariant(productId: string, variantId: string, _actor: ActorInfo): Promise<void> {
+    await apiClient.deleteProductVariant(productId, variantId);
   },
 };
 

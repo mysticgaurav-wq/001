@@ -5,9 +5,13 @@ import {
   calculateNetMargin,
   canTransitionImportJobStatus,
   categoryInputSchema,
+  idempotencyKeySchema,
   normalizeSearchTags,
   privatePricingInputSchema,
+  productCreateRequestSchema,
   productInputSchema,
+  productStatusUpdateSchema,
+  productVariantCreateRequestSchema,
   SELLING_UNITS,
   slugify,
   supplierInputSchema,
@@ -341,4 +345,127 @@ test('Phase 1B bulk import foundation handles controlled chunking, duplicate det
   assert.equal(result.checkpoint.estimatedFirestoreBatchOps, 3);
   assert.equal(result.checkpoint.fitsSingleWriteBatch, true);
   assert.equal(result.checkpoint.partialRecoveryRequired, true);
+});
+
+test('productInputSchema validates EVERY element (including middle indices) of additionalImageRefs and searchTags and enforces strict types', () => {
+  // Invalid middle element (index 5 of 10) in additionalImageRefs MUST be rejected
+  const imgsWithBadMiddle = Array.from(
+    { length: 10 },
+    (_, i) => `optimized-web/prd_mid/img_${i}.webp`,
+  );
+  imgsWithBadMiddle[5] = 'data:image/png;base64,\nevilMiddlePayload';
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'WD99-MID-IMG',
+      name: 'Middle Image Attack',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      additionalImageRefs: imgsWithBadMiddle,
+      status: 'draft',
+    }),
+  );
+
+  // Empty middle element in additionalImageRefs MUST also be rejected
+  const imgsWithEmptyMiddle = [
+    'optimized-web/prd_mid/img_0.webp',
+    '   ',
+    'optimized-web/prd_mid/img_2.webp',
+  ];
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'WD99-MID-EMPTY',
+      name: 'Empty Middle Image',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      additionalImageRefs: imgsWithEmptyMiddle,
+      status: 'draft',
+    }),
+  );
+
+  // Invalid middle element (index 7 of 15) in searchTags with embedded newline or >40 chars MUST be rejected
+  const tagsWithNewlineMiddle = Array.from({ length: 15 }, (_, i) => `tag_${i}`);
+  tagsWithNewlineMiddle[7] = 'valid\ninjected';
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'WD99-MID-TAG-NL',
+      name: 'Middle Tag Newline Attack',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      searchTags: tagsWithNewlineMiddle,
+      status: 'draft',
+    }),
+  );
+
+  const tagsWithLongMiddle = Array.from({ length: 15 }, (_, i) => `tag_${i}`);
+  tagsWithLongMiddle[7] = 'x'.repeat(41);
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'WD99-MID-TAG-LEN',
+      name: 'Middle Tag Oversized',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      searchTags: tagsWithLongMiddle,
+      status: 'draft',
+    }),
+  );
+
+  // String numeric type on product fields MUST be rejected
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'WD99-STR-NUM',
+      name: 'String Width Attempt',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      width: '53',
+      status: 'draft',
+    }),
+  );
+
+  // Path traversal in optional foreign key IDs MUST be rejected
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'WD99-BAD-REF',
+      name: 'Traversal Ref',
+      categoryId: 'cat_wallpaper',
+      brandId: '../evil_brand',
+      sellingUnit: 'roll',
+      status: 'draft',
+    }),
+  );
+
+  // Valid server request schemas
+  const statusReq = productStatusUpdateSchema.parse({
+    status: 'reviewed',
+    reason: 'Verified against supplier catalogue page 12',
+  });
+  assert.equal(statusReq.status, 'reviewed');
+  assert.throws(() =>
+    productStatusUpdateSchema.parse({
+      status: 'published',
+      sku: 'TAMPERED',
+    }),
+  );
+
+  assert.equal(idempotencyKeySchema.parse('idem_create_2026_001'), 'idem_create_2026_001');
+  assert.throws(() => idempotencyKeySchema.parse('../bad/key'));
+
+  const createReq = productCreateRequestSchema.parse({
+    product: {
+      sku: 'WD99-API-001',
+      name: 'API Product',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      status: 'draft',
+    },
+    idempotencyKey: 'idem_api_001',
+  });
+  assert.equal(createReq.idempotencyKey, 'idem_api_001');
+
+  const varReq = productVariantCreateRequestSchema.parse({
+    variantSku: 'WD99-API-001-BG',
+    label: 'Beige Linen',
+    colour: 'Beige',
+    status: 'draft',
+  });
+  assert.equal(varReq.variantSku, 'WD99-API-001-BG');
 });

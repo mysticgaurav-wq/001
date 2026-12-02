@@ -66,6 +66,111 @@ export const apiClient = {
     });
   },
 
+  async createProduct<TProduct, TPricing>(
+    payload: {
+      product: TProduct;
+      privatePricing?: TPricing | null;
+    },
+    idempotencyKey?: string,
+  ): Promise<{
+    productId: string;
+    auditLogId: string | null;
+    idempotentReplay: boolean;
+    schemaVersion: number;
+    computed: { marginAmount: number | null; marginPercent: number | null };
+  }> {
+    const headers = await getAuthHeaders();
+    if (idempotencyKey) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+    return requestJson('/api/v1/products', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateProduct<TProduct, TPricing>(
+    productId: string,
+    payload: {
+      product: TProduct;
+      privatePricing?: TPricing | null;
+    },
+  ): Promise<{
+    productId: string;
+    auditLogId: string;
+    schemaVersion: number;
+    computed: { marginAmount: number | null; marginPercent: number | null };
+  }> {
+    const headers = await getAuthHeaders();
+    return requestJson(`/api/v1/products/${encodeURIComponent(productId)}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateProductStatus(
+    productId: string,
+    payload: {
+      status: 'draft' | 'reviewed' | 'published' | 'archived';
+      reason?: string | null;
+    },
+  ): Promise<{
+    productId: string;
+    previousStatus: string;
+    status: string;
+    auditLogId: string;
+    schemaVersion: number;
+  }> {
+    const headers = await getAuthHeaders();
+    return requestJson(`/api/v1/products/${encodeURIComponent(productId)}/status`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async createProductVariant<TVariant>(
+    productId: string,
+    payload: TVariant,
+    idempotencyKey?: string,
+  ): Promise<{
+    variantId: string;
+    productId: string;
+    auditLogId: string | null;
+    idempotentReplay: boolean;
+    schemaVersion: number;
+  }> {
+    const headers = await getAuthHeaders();
+    if (idempotencyKey) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+    return requestJson(`/api/v1/products/${encodeURIComponent(productId)}/variants`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteProductVariant(
+    productId: string,
+    variantId: string,
+  ): Promise<{
+    variantId: string;
+    productId: string;
+    auditLogId: string;
+  }> {
+    const headers = await getAuthHeaders();
+    return requestJson(
+      `/api/v1/products/${encodeURIComponent(productId)}/variants/${encodeURIComponent(variantId)}`,
+      {
+        method: 'DELETE',
+        headers,
+      },
+    );
+  },
+
   async validateProduct<TProduct, TPricing>(payload: {
     product: TProduct;
     privatePricing?: TPricing | null;

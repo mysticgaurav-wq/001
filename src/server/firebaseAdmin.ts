@@ -105,7 +105,7 @@ interface FirestoreRestDocument {
   };
 }
 
-function isCredentialOrIamError(err: unknown): boolean {
+export function isCredentialOrIamError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   const code = (err as { code?: unknown })?.code;
   return (
@@ -131,13 +131,14 @@ function isCredentialOrIamError(err: unknown): boolean {
 export async function lookupTrustedAdminRecord(
   uid: string,
   verifiedIdToken?: string,
+  firestoreOverride?: Firestore,
 ): Promise<TrustedAdminLookupRecord | null> {
   if (!VALID_DOC_ID_RE.test(uid)) {
     return null;
   }
 
   try {
-    const db = getAdminFirestore();
+    const db = firestoreOverride ?? getAdminFirestore();
     const snap = await db.collection('admins').doc(uid).get();
     if (!snap.exists) {
       return null;
@@ -158,7 +159,12 @@ export async function lookupTrustedAdminRecord(
       email: typeof data.email === 'string' ? data.email : undefined,
     };
   } catch (err) {
-    if (!verifiedIdToken || !isCredentialOrIamError(err) || process.env.FIRESTORE_EMULATOR_HOST) {
+    if (
+      firestoreOverride ||
+      !verifiedIdToken ||
+      !isCredentialOrIamError(err) ||
+      process.env.FIRESTORE_EMULATOR_HOST
+    ) {
       throw err;
     }
   }

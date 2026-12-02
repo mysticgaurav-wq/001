@@ -98,14 +98,6 @@ service cloud.firestore {
       return u in ['roll', 'panel', 'sheet', 'piece', 'sqft', 'rft'];
     }
 
-    function isValidMeasurementUnit(u) {
-      return u in ['mm', 'cm', 'm', 'inch', 'ft'];
-    }
-
-    function isValidProductStatus(s) {
-      return s in ['draft', 'reviewed', 'published', 'archived'];
-    }
-
     function isValidImportJobStatus(s) {
       return s in ['queued', 'uploading', 'uploaded', 'processing', 'paused', 'review_required', 'completed', 'failed', 'cancelled'];
     }
@@ -250,172 +242,8 @@ service cloud.firestore {
         data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
     }
 
-    function isValidProductStrings(d) {
-      let sc = d.get('supplierProductCode', null);
-      let desc = d.get('description', null);
-      let sub = d.get('subcategoryId', null);
-      let br = d.get('brandId', null);
-      let sup = d.get('supplierId', null);
-      let catlg = d.get('catalogueId', null);
-      let col = d.get('colour', null);
-      let pat = d.get('designPattern', null);
-      let mat = d.get('material', null);
-      return (sc == null || (sc is string && sc.size() <= 80)) &&
-        (desc == null || (desc is string && desc.size() <= 2000)) &&
-        (sub == null || (sub is string && sub.size() <= 128)) &&
-        (br == null || (br is string && br.size() <= 128)) &&
-        (sup == null || (sup is string && sup.size() <= 128)) &&
-        (catlg == null || (catlg is string && catlg.size() <= 128)) &&
-        (col == null || (col is string && col.size() <= 80)) &&
-        (pat == null || (pat is string && pat.size() <= 120)) &&
-        (mat == null || (mat is string && mat.size() <= 120));
-    }
-
-    function isValidProductDimensions(d) {
-      let w = d.get('width', null);
-      let h = d.get('height', null);
-      let l = d.get('length', null);
-      let t = d.get('thickness', null);
-      let ca = d.get('coverageArea', null);
-      let pg = d.get('sourcePdfPageNumber', null);
-      return (w == null || (w is number && w >= 0 && w <= 100000)) &&
-        (h == null || (h is number && h >= 0 && h <= 100000)) &&
-        (l == null || (l is number && l >= 0 && l <= 100000)) &&
-        (t == null || (t is number && t >= 0 && t <= 10000)) &&
-        (ca == null || (ca is number && ca >= 0 && ca <= 100000)) &&
-        (pg == null || (pg is number && pg >= 1 && pg <= 5000));
-    }
-
-    function isValidProductPricing(d) {
-      let sp = d.get('sellingPrice', null);
-      let mrp = d.get('mrp', null);
-      let gst = d.get('gstRate', null);
-      let sq = d.get('stockQuantity', null);
-      let moq = d.get('minOrderQuantity', null);
-      let vc = d.get('variantCount', null);
-      return (sp == null || (sp is number && sp >= 0 && sp <= 100000000)) &&
-        (mrp == null || (mrp is number && mrp >= 0 && mrp <= 100000000)) &&
-        (gst == null || (gst is number && gst >= 0 && gst <= 28)) &&
-        (sq == null || (sq is number && sq >= 0 && sq <= 10000000)) &&
-        (moq == null || (moq is number && moq >= 1 && moq <= 1000000)) &&
-        (vc == null || (vc is number && vc >= 0 && vc <= 500));
-    }
-
-    function isValidImageList(imgs) {
-      let n = imgs.size();
-      return n <= 12 && (n == 0 || (isSafeImageRef(imgs[0]) && (n == 1 || isSafeImageRef(imgs[n - 1]))));
-    }
-
-    function isValidTagList(tags) {
-      let n = tags.size();
-      return n <= 20 && (n == 0 || (
-        tags[0] is string && tags[0].size() >= 1 && tags[0].size() <= 40 &&
-        (n == 1 || (tags[n - 1] is string && tags[n - 1].size() >= 1 && tags[n - 1].size() <= 40))
-      ));
-    }
-
-    function isValidProductMediaAndTags(d) {
-      let mu = d.get('measurementUnit', null);
-      let img = d.get('primaryImageRef', null);
-      let imgs = d.get('additionalImageRefs', null);
-      let tags = d.get('searchTags', null);
-      return (mu == null || mu in ['mm', 'cm', 'm', 'inch', 'ft']) &&
-        optImageVal(img) &&
-        (imgs == null || (imgs is list && isValidImageList(imgs))) &&
-        (tags == null || (tags is list && isValidTagList(tags)));
-    }
-
-    function isValidProduct(d, productId) {
-      let k = d.keys();
-      return k.hasAll(['id', 'sku', 'name', 'categoryId', 'sellingUnit', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
-        k.hasOnly([
-          'id', 'sku', 'supplierProductCode', 'name', 'description',
-          'categoryId', 'subcategoryId', 'brandId', 'supplierId', 'catalogueId',
-          'sourcePdfPageNumber', 'primaryImageRef', 'additionalImageRefs',
-          'colour', 'designPattern', 'material',
-          'width', 'height', 'length', 'thickness', 'coverageArea',
-          'measurementUnit', 'sellingUnit',
-          'sellingPrice', 'mrp', 'gstRate', 'stockQuantity', 'minOrderQuantity',
-          'variantCount', 'searchTags', 'status',
-          'createdBy', 'createdAt', 'updatedAt', 'schemaVersion'
-        ]) &&
-        d.id == productId &&
-        d.sku is string && d.sku.size() <= 64 && d.sku.matches('^[A-Za-z0-9_\\-\\.]+$') &&
-        d.name is string && d.name.size() >= 1 && d.name.size() <= 200 &&
-        isValidId(d.categoryId) &&
-        d.sellingUnit in ['roll', 'panel', 'sheet', 'piece', 'sqft', 'rft'] &&
-        d.status in ['draft', 'reviewed', 'published', 'archived'] &&
-        d.createdBy is string && d.createdBy.size() >= 1 && d.createdBy.size() <= 128 &&
-        d.createdAt is timestamp &&
-        d.updatedAt is timestamp &&
-        d.schemaVersion is int && d.schemaVersion >= 1 && d.schemaVersion <= 10 &&
-        isValidProductStrings(d) &&
-        isValidProductDimensions(d) &&
-        isValidProductPricing(d) &&
-        isValidProductMediaAndTags(d);
-    }
-
-    function canCreateProduct(d, productId) {
-      return isVerifiedUser() &&
-        isValidId(productId) &&
-        isValidProduct(d, productId) &&
-        d.createdBy == request.auth.uid &&
-        d.createdAt == request.time &&
-        d.updatedAt == request.time &&
-        hasActiveAdmin() &&
-        exists(/databases/$(database)/documents/categories/$(d.categoryId));
-    }
-
-    function canUpdateProduct(d, prev, productId) {
-      let changed = d.diff(prev).affectedKeys();
-      return isVerifiedUser() &&
-        isValidId(productId) &&
-        isValidProduct(d, productId) &&
-        d.createdAt == prev.createdAt &&
-        d.updatedAt == request.time &&
-        d.id == prev.id &&
-        d.createdBy == prev.createdBy &&
-        hasActiveAdmin() &&
-        (changed.hasOnly(['status', 'updatedAt']) || !changed.hasAny(['id', 'createdBy', 'createdAt', 'schemaVersion'])) &&
-        (d.categoryId == prev.categoryId || exists(/databases/$(database)/documents/categories/$(d.categoryId)));
-    }
-
-    function isValidPrivatePricing(data, productId) {
-      return data.keys().hasAll(['productId', 'currency', 'updatedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
-        data.keys().hasOnly(['productId', 'supplierId', 'purchasePrice', 'currency', 'supplierDiscountPercent', 'confidentialNotes', 'updatedBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
-        data.productId == productId &&
-        isValidId(data.productId) &&
-        isOptionalString(data, 'supplierId', 128) &&
-        isOptionalNumber(data, 'purchasePrice', 0, 100000000) &&
-        data.currency in ['INR', 'USD', 'EUR'] &&
-        isOptionalNumber(data, 'supplierDiscountPercent', 0, 100) &&
-        isOptionalString(data, 'confidentialNotes', 1000) &&
-        isNonEmptyString(data.updatedBy, 128) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp &&
-        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
-    }
-
-    function isValidProductVariant(data, variantId) {
-      return data.keys().hasAll(['id', 'productId', 'variantSku', 'label', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
-        data.keys().hasOnly(['id', 'productId', 'variantSku', 'label', 'colour', 'finish', 'imageRef', 'sellingPrice', 'mrp', 'stockQuantity', 'status', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
-        data.id == variantId &&
-        isValidId(data.id) &&
-        isValidId(data.productId) &&
-        isNonEmptyString(data.variantSku, 64) && data.variantSku.matches('^[A-Za-z0-9_\\-\\.]+$') &&
-        isNonEmptyString(data.label, 120) &&
-        isOptionalString(data, 'colour', 80) &&
-        isOptionalString(data, 'finish', 80) &&
-        isOptionalImageRef(data, 'imageRef') &&
-        isOptionalNumber(data, 'sellingPrice', 0, 100000000) &&
-        isOptionalNumber(data, 'mrp', 0, 100000000) &&
-        isOptionalNumber(data, 'stockQuantity', 0, 10000000) &&
-        isValidProductStatus(data.status) &&
-        isNonEmptyString(data.createdBy, 128) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp &&
-        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10;
-    }
+    // Canonical product, privatePricing, and productVariant writes are server-only
+    // (enforced via authenticated Express API + Zod + Firebase Admin SDK transactions).
 
     function isValidMediaAsset(data, assetId) {
       return data.keys().hasAll(['id', 'namespace', 'storagePath', 'fileName', 'mimeType', 'sizeBytes', 'isImmutable', 'createdBy', 'createdAt', 'updatedAt', 'schemaVersion']) &&
@@ -674,60 +502,25 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Canonical Products (No purchase prices or confidential supplier terms)
+    // Canonical Products (Server-only writes via authenticated Express API + Firebase Admin SDK)
     match /products/{productId} {
       allow get: if isAdmin() && isValidId(productId);
       allow list: if isAdmin();
-      allow create: if canCreateProduct(request.resource.data, productId);
-      allow update: if canUpdateProduct(request.resource.data, resource.data, productId);
-      allow delete: if false;
+      allow create, update, delete: if false;
 
-      // Confidential Purchase Pricing Subcollection (Isolated from future public product reads)
+      // Confidential Purchase Pricing Subcollection (Server-only writes; isolated from public product reads)
       match /privatePricing/{pricingId} {
         allow get: if isAdmin() && isValidId(productId) && isValidId(pricingId);
         allow list: if isAdmin() && isValidId(productId);
-        allow create: if isVerifiedUser() &&
-          isValidId(productId) &&
-          isValidId(pricingId) &&
-          isValidPrivatePricing(incoming(), productId) &&
-          incoming().updatedBy == request.auth.uid &&
-          hasValidCreateTimestamps(incoming()) &&
-          isAdmin() &&
-          existsAfter(/databases/$(database)/documents/products/$(productId));
-        allow update: if isVerifiedUser() &&
-          isValidId(productId) &&
-          isValidId(pricingId) &&
-          isValidPrivatePricing(incoming(), productId) &&
-          incoming().productId == existing().productId &&
-          incoming().updatedBy == request.auth.uid &&
-          hasValidUpdateTimestamps(incoming(), existing()) &&
-          isAdmin() &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['supplierId', 'purchasePrice', 'currency', 'supplierDiscountPercent', 'confidentialNotes', 'updatedBy', 'updatedAt']);
-        allow delete: if false;
+        allow create, update, delete: if false;
       }
     }
 
-    // Product Variants
+    // Product Variants (Server-only writes via authenticated Express API + Firebase Admin SDK)
     match /productVariants/{variantId} {
       allow get: if isAdmin() && isValidId(variantId);
       allow list: if isAdmin();
-      allow create: if isVerifiedUser() &&
-        isValidId(variantId) &&
-        isValidProductVariant(incoming(), variantId) &&
-        incoming().createdBy == request.auth.uid &&
-        hasValidCreateTimestamps(incoming()) &&
-        isAdmin() &&
-        exists(/databases/$(database)/documents/products/$(incoming().productId));
-      allow update: if isVerifiedUser() &&
-        isValidId(variantId) &&
-        isValidProductVariant(incoming(), variantId) &&
-        hasValidUpdateTimestamps(incoming(), existing()) &&
-        incoming().id == existing().id &&
-        incoming().productId == existing().productId &&
-        incoming().createdBy == existing().createdBy &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['variantSku', 'label', 'colour', 'finish', 'imageRef', 'sellingPrice', 'mrp', 'stockQuantity', 'status', 'updatedAt']);
-      allow delete: if isAdmin() && isValidId(variantId);
+      allow create, update, delete: if false;
     }
 
     // Media Assets Reference Index

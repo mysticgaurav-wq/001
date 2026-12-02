@@ -17,6 +17,7 @@ import {
   PRODUCT_STATUSES,
   SELLING_UNITS,
 } from '../../shared/validation';
+import { hasPermission } from '../../shared/rbac';
 import {
   type Brand,
   type Catalogue,
@@ -106,7 +107,11 @@ const EMPTY_FORM: ProductFormState = {
 const PAGE_SIZE = 15;
 
 export function ProductsView() {
-  const { firebaseUser } = useAuth();
+  const { firebaseUser, role } = useAuth();
+  const canCreateProduct = hasPermission(role, 'product:create');
+  const canUpdateProduct = hasPermission(role, 'product:update');
+  const canChangeStatus = hasPermission(role, 'product:status_change');
+  const canManageVariants = hasPermission(role, 'product:variant_write');
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [subcategories, setSubcategories] = useState<Subcategory[]>([]);
@@ -134,6 +139,7 @@ export function ProductsView() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [hasExistingPricing, setHasExistingPricing] = useState(false);
+  const [createIdempotencyKey, setCreateIdempotencyKey] = useState<string>('');
   const [form, setForm] = useState<ProductFormState>(EMPTY_FORM);
 
   // Variant sub-records for editing product
@@ -217,9 +223,17 @@ export function ProductsView() {
   };
 
   const openCreateDrawer = () => {
+    if (!canCreateProduct) return;
     setEditingProduct(null);
     setHasExistingPricing(false);
     setVariants([]);
+    setCreateIdempotencyKey(
+      `prd_idem_${Date.now().toString(36)}_${
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+          : Math.random().toString(36).slice(2, 14)
+      }`,
+    );
     setForm({
       ...EMPTY_FORM,
       categoryId: categories[0]?.id ?? '',
@@ -348,17 +362,27 @@ export function ProductsView() {
 
     try {
       if (editingProduct) {
-        await productsRepo.updateWithPrivatePricing(
-          editingProduct.id,
+        if (!canUpdateProduct && canChangeStatus) {
+          await productsRepo.updateStatus(editingProduct.id, form.status);
+          setFeedback(`Updated status of ${editingProduct.sku} to ${form.status} via authenticated server API.`);
+        } else {
+          await productsRepo.updateWithPrivatePricing(
+            editingProduct.id,
+            productPayload,
+            privatePricingPayload,
+            hasExistingPricing,
+            actor,
+          );
+          setFeedback(`Updated product ${productPayload.sku} via authenticated server API.`);
+        }
+      } else {
+        await productsRepo.createWithPrivatePricing(
           productPayload,
           privatePricingPayload,
-          hasExistingPricing,
           actor,
+          createIdempotencyKey || undefined,
         );
-        setFeedback(`Updated product ${productPayload.sku} (validated server-side & saved to Firestore).`);
-      } else {
-        await productsRepo.createWithPrivatePricing(productPayload, privatePricingPayload, actor);
-        setFeedback(`Created product ${productPayload.sku} with isolated private pricing.`);
+        setFeedback(`Created product ${productPayload.sku} with isolated private pricing via authenticated server API.`);
       }
       setDrawerOpen(false);
       await loadPage(cursorStack[pageIndex] ?? null);
@@ -369,8 +393,24 @@ export function ProductsView() {
     }
   };
 
+  const handleQuickStatusChange = async (product: Product, nextStatus: ProductStatus) => {
+    if (!canChangeStatus || nextStatus === product.status) return;
+    setSaving(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await productsRepo.updateStatus(product.id, nextStatus);
+      setFeedback(`Updated status of ${product.sku} to ${nextStatus}.`);
+      await loadPage(cursorStack[pageIndex] ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update product status.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleAddVariant = async () => {
-    if (!actor || !editingProduct || !newVariantSku.trim() || !newVariantLabel.trim()) return;
+    if (!actor || !editingProduct || !canManageVariants || !newVariantSku.trim() || !newVariantLabel.trim()) return;
     setSaving(true);
     try {
       await productsRepo.createVariant(
@@ -400,11 +440,13 @@ export function ProductsView() {
   };
 
   const handleDeleteVariant = async (variantId: string) => {
-    if (!actor || !editingProduct) return;
+    if (!actor || !editingProduct || !canManageVariants) return;
     setSaving(true);
     try {
-      await productsRepo.deleteVariant(variantId, actor);
+      await productsRepo.deleteVariant(editingProduct.id, variantId, actor);
       setVariants(await productsRepo.listVariants(editingProduct.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete variant.');
     } finally {
       setSaving(false);
     }
@@ -436,7 +478,8 @@ export function ProductsView() {
         <button
           type="button"
           onClick={openCreateDrawer}
-          disabled={categories.length === 0}
+          disabled={categories.length === 0 || !canCreateProduct}
+          title={!canCreateProduct ? 'Only catalogue_admin and super_admin can create products' : undefined}
           className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FAF7F2] bg-[#2B211A] rounded-lg hover:bg-[#3F3127] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
         >
           <Plus className="w-3.5 h-3.5 text-[#D9BE8F]" />
@@ -598,17 +641,35 @@ export function ProductsView() {
                         {p.mrp !== null ? `₹${p.mrp.toLocaleString('en-IN')}` : '—'}
                       </td>
                       <td className={`py-3 px-4 text-xs font-medium capitalize ${statusTone[p.status]}`}>
-                        {p.status}
+                        {canChangeStatus ? (
+                          <select
+                            aria-label={`Change status for ${p.sku}`}
+                            value={p.status}
+                            disabled={saving}
+                            onChange={(e) =>
+                              void handleQuickStatusChange(p, e.target.value as ProductStatus)
+                            }
+                            className={`px-2 py-1 text-xs font-medium capitalize bg-[#FAF7F2] border border-[#E5DBCC] rounded-md ${statusTone[p.status]}`}
+                          >
+                            {PRODUCT_STATUSES.map((s) => (
+                              <option key={s} value={s}>
+                                {s}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          p.status
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right">
                         <button
                           type="button"
                           onClick={() => void openEditDrawer(p)}
-                          aria-label={`Edit product ${p.sku}`}
+                          aria-label={canUpdateProduct ? `Edit product ${p.sku}` : `Review product ${p.sku}`}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#635347] hover:text-[#2B211A] hover:bg-[#EAE0D0] rounded cursor-pointer"
                         >
                           <Edit2 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
+                          <span>{canUpdateProduct ? 'Edit' : 'Review'}</span>
                         </button>
                       </td>
                     </tr>
@@ -1292,10 +1353,14 @@ export function ProductsView() {
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || (!editingProduct && !canCreateProduct) || (Boolean(editingProduct) && !canUpdateProduct && !canChangeStatus)}
                   className="px-5 py-2.5 text-xs font-medium text-[#FAF7F2] bg-[#2B211A] rounded-lg hover:bg-[#3F3127] disabled:opacity-60 cursor-pointer"
                 >
-                  {saving ? 'Validating & Saving…' : 'Save Product to Firestore'}
+                  {saving
+                    ? 'Saving via Server API…'
+                    : editingProduct && !canUpdateProduct
+                      ? 'Update Status via Server API'
+                      : 'Save Product via Server API'}
                 </button>
               </div>
             </form>

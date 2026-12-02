@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
+import type { Firestore } from 'firebase-admin/firestore';
 import { ZodError } from 'zod';
 import {
   brandInputSchema,
@@ -17,7 +18,21 @@ import {
   type AuthenticatedContext,
   type TokenVerifier,
   createRequireAuthMiddleware,
+  createRequirePermissionMiddleware,
 } from './authMiddleware';
+import {
+  getAdminFirestore,
+  isCredentialOrIamError,
+  lookupTrustedAdminRecord,
+} from './firebaseAdmin';
+import {
+  createProductVariant,
+  createProductWithPricing,
+  deleteProductVariant,
+  ProductServiceError,
+  updateProductStatus,
+  updateProductWithPricing,
+} from './productService';
 import { createRateLimitMiddleware } from './rateLimit';
 import { SCHEMA_VERSION } from '../types/domain';
 import {
@@ -29,6 +44,7 @@ import {
 export interface ApiRouterOptions {
   verifier?: TokenVerifier;
   adminLookup?: AdminRecordLookup;
+  firestore?: Firestore;
   rateLimitWindowMs?: number;
   rateLimitMaxRequests?: number;
 }
@@ -50,6 +66,36 @@ function sendValidationError(res: Response, error: unknown): void {
   res.status(400).json({
     error: 'validation_failed',
     message,
+  });
+}
+
+function sendProductRouteError(res: Response, error: unknown): void {
+  if (error instanceof ZodError) {
+    sendValidationError(res, error);
+    return;
+  }
+
+  if (error instanceof ProductServiceError) {
+    res.status(error.statusCode).json({
+      error: error.code,
+      message: error.message,
+      ...(error.details !== undefined ? { details: error.details } : {}),
+    });
+    return;
+  }
+
+  if (isCredentialOrIamError(error)) {
+    res.status(503).json({
+      error: 'admin_sdk_iam_required',
+      message:
+        'Server-side Firestore Admin SDK write access requires IAM permissions (roles/datastore.user) or the local Firebase Emulator.',
+    });
+    return;
+  }
+
+  res.status(500).json({
+    error: 'internal_server_error',
+    message: 'An unexpected error occurred while processing the product operation.',
   });
 }
 
@@ -77,17 +123,32 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
 
   router.use(createRateLimitMiddleware({ windowMs, maxRequests, keyPrefix: 'v1' }));
 
+  const resolvedAdminLookup: AdminRecordLookup | undefined =
+    options?.adminLookup ??
+    (options?.firestore
+      ? (uid: string, idToken: string) =>
+          lookupTrustedAdminRecord(uid, idToken, options.firestore)
+      : undefined);
+
+  const getFirestoreInstance = (): Firestore => options?.firestore ?? getAdminFirestore();
+
   const requireSignedIn = createRequireAuthMiddleware({
     verifier: options?.verifier,
-    adminLookup: options?.adminLookup,
+    adminLookup: resolvedAdminLookup,
     requireAdmin: false,
   });
 
   const requireAdmin = createRequireAuthMiddleware({
     verifier: options?.verifier,
-    adminLookup: options?.adminLookup,
+    adminLookup: resolvedAdminLookup,
     requireAdmin: true,
   });
+
+  const requireProductCreate = createRequirePermissionMiddleware('product:create');
+  const requireProductUpdate = createRequirePermissionMiddleware('product:update');
+  const requireProductStatusChange = createRequirePermissionMiddleware('product:status_change');
+  const requireVariantWrite = createRequirePermissionMiddleware('product:variant_write');
+  const requireBulkValidate = createRequirePermissionMiddleware('product:bulk_validate');
 
   // Public Cloud Run liveness & readiness probe
   router.get('/health', (_req: Request, res: Response) => {
@@ -115,7 +176,118 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
     });
   });
 
-  // Server-side validation for Product + Private Pricing (strict separation)
+  // =========================================================================
+  // Canonical Server-Side Product Write Architecture (Admin SDK Transactions)
+  // Direct client writes to /products, /privatePricing, /productVariants are denied in firestore.rules.
+  // =========================================================================
+
+  // Create canonical product + isolated privatePricing + audit log atomically
+  router.post(
+    '/products',
+    requireAdmin,
+    requireProductCreate,
+    async (req: Request, res: Response) => {
+      try {
+        const actor = res.locals.authUser as AuthenticatedContext;
+        const result = await createProductWithPricing(
+          getFirestoreInstance(),
+          actor,
+          req.body,
+          req.headers['idempotency-key'],
+        );
+        res.status(result.idempotentReplay ? 200 : 201).json(result);
+      } catch (error) {
+        sendProductRouteError(res, error);
+      }
+    },
+  );
+
+  // Full product + isolated privatePricing update (preserves immutable id, createdBy, createdAt, schemaVersion)
+  router.put(
+    '/products/:productId',
+    requireAdmin,
+    requireProductUpdate,
+    async (req: Request, res: Response) => {
+      try {
+        const actor = res.locals.authUser as AuthenticatedContext;
+        const result = await updateProductWithPricing(
+          getFirestoreInstance(),
+          actor,
+          String(req.params.productId ?? ''),
+          req.body,
+        );
+        res.status(200).json(result);
+      } catch (error) {
+        sendProductRouteError(res, error);
+      }
+    },
+  );
+
+  // Controlled product status transition (permitted for super_admin, catalogue_admin, AND reviewer)
+  router.patch(
+    '/products/:productId/status',
+    requireAdmin,
+    requireProductStatusChange,
+    async (req: Request, res: Response) => {
+      try {
+        const actor = res.locals.authUser as AuthenticatedContext;
+        const result = await updateProductStatus(
+          getFirestoreInstance(),
+          actor,
+          String(req.params.productId ?? ''),
+          req.body,
+        );
+        res.status(200).json(result);
+      } catch (error) {
+        sendProductRouteError(res, error);
+      }
+    },
+  );
+
+  // Create product variant + increment parent variantCount + audit log atomically
+  router.post(
+    '/products/:productId/variants',
+    requireAdmin,
+    requireVariantWrite,
+    async (req: Request, res: Response) => {
+      try {
+        const actor = res.locals.authUser as AuthenticatedContext;
+        const result = await createProductVariant(
+          getFirestoreInstance(),
+          actor,
+          String(req.params.productId ?? ''),
+          req.body,
+          req.headers['idempotency-key'],
+        );
+        res.status(result.idempotentReplay ? 200 : 201).json(result);
+      } catch (error) {
+        sendProductRouteError(res, error);
+      }
+    },
+  );
+
+  // Delete product variant + decrement parent variantCount + audit log atomically
+  router.delete(
+    '/products/:productId/variants/:variantId',
+    requireAdmin,
+    requireVariantWrite,
+    async (req: Request, res: Response) => {
+      try {
+        const actor = res.locals.authUser as AuthenticatedContext;
+        const result = await deleteProductVariant(
+          getFirestoreInstance(),
+          actor,
+          String(req.params.productId ?? ''),
+          String(req.params.variantId ?? ''),
+        );
+        res.status(200).json(result);
+      } catch (error) {
+        sendProductRouteError(res, error);
+      }
+    },
+  );
+
+  // Server-side validation for Product + Private Pricing (validate-only; strict separation)
   router.post('/validate/product', requireAdmin, (req: Request, res: Response) => {
     try {
       const body = req.body as {
@@ -154,20 +326,25 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
   });
 
   // Phase 1B-ready controlled batch validation (validate-only; performs NO Firestore writes)
-  router.post('/validate/product-batch', requireAdmin, (req: Request, res: Response) => {
-    try {
-      const evaluation = evaluateBulkProductBatch(req.body);
-      res.json({
-        valid: evaluation.failed.length === 0,
-        schemaVersion: SCHEMA_VERSION,
-        writeExecuted: false,
-        ...evaluation,
-        validatedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      sendValidationError(res, error);
-    }
-  });
+  router.post(
+    '/validate/product-batch',
+    requireAdmin,
+    requireBulkValidate,
+    (req: Request, res: Response) => {
+      try {
+        const evaluation = evaluateBulkProductBatch(req.body);
+        res.json({
+          valid: evaluation.failed.length === 0,
+          schemaVersion: SCHEMA_VERSION,
+          writeExecuted: false,
+          ...evaluation,
+          validatedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        sendValidationError(res, error);
+      }
+    },
+  );
 
   router.post('/validate/category', requireAdmin, (req: Request, res: Response) => {
     try {
@@ -262,8 +439,9 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
         maxItemsPerControlledBatch: MAX_BULK_BATCH_ITEMS,
         maxFirestoreOpsPerBatch: MAX_FIRESTORE_BATCH_OPS,
         validationEndpoint: '/api/v1/validate/product-batch',
+        writePath: 'Server-side Express API + Firebase Admin SDK transactions (direct client writes denied)',
         duplicateDetectionSignals: ['sku_in_catalogue', 'sku_in_batch', 'image_sha256'],
-        idempotencyStrategy: 'jobId:catalogueId:page:slot:sku + deterministic product ID',
+        idempotencyStrategy: 'jobId:catalogueId:page:slot:sku + Idempotency-Key deduplication',
         checkpointField: 'importJobs/{jobId}.checkpointPage',
         partialFailureRecovery: 'Per-item validation quarantine without aborting valid batch items',
       },

@@ -1,5 +1,10 @@
 import type { Request, Response, NextFunction } from 'express';
-import { resolveUserRole, type AdminRole } from '../shared/rbac';
+import {
+  hasPermission,
+  resolveUserRole,
+  type AdminRole,
+  type PermissionAction,
+} from '../shared/rbac';
 import { UserRole } from '../types/domain';
 import { getAdminAuth, lookupTrustedAdminRecord } from './firebaseAdmin';
 
@@ -124,6 +129,34 @@ export function createRequireAuthMiddleware(options?: {
         error: 'forbidden',
         message: 'Administrator access requires an active UID record in the trusted admins collection.',
         reason: authUser.reason,
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+/**
+ * Enforces an explicit permission from ROLE_PERMISSION_MATRIX after `requireAdmin` has populated `res.locals.authUser`.
+ */
+export function createRequirePermissionMiddleware(action: PermissionAction) {
+  return (_req: Request, res: Response, next: NextFunction): void => {
+    const authUser = res.locals.authUser as AuthenticatedContext | undefined;
+    if (!authUser || !authUser.isAdmin) {
+      res.status(403).json({
+        error: 'forbidden',
+        message: 'Administrator access requires an active UID record in the trusted admins collection.',
+      });
+      return;
+    }
+
+    if (!hasPermission(authUser.role, action)) {
+      res.status(403).json({
+        error: 'insufficient_role_permission',
+        message: `Role "${authUser.role}" does not have permission "${action}".`,
+        role: authUser.role,
+        requiredPermission: action,
       });
       return;
     }

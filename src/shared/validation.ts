@@ -63,6 +63,27 @@ const optionalTrimmedString = (maxLen: number) =>
     .nullish()
     .transform((v) => (v && v.length > 0 ? v : null));
 
+const optionalSingleLineString = (maxLen: number) =>
+  z
+    .string()
+    .trim()
+    .max(maxLen)
+    .refine((val) => !/[\r\n]/.test(val), {
+      message: 'Value must not contain line breaks',
+    })
+    .nullish()
+    .transform((v) => (v && v.length > 0 ? v : null));
+
+const optionalIdString = () =>
+  z
+    .string()
+    .trim()
+    .nullish()
+    .transform((v) => (v && v.length > 0 ? v : null))
+    .refine((v) => v === null || ID_REGEX.test(v), {
+      message: 'Reference ID must be 1–128 alphanumeric, underscore, or hyphen characters',
+    });
+
 const optionalNumber = (minVal: number, maxVal: number) =>
   z
     .union([z.number(), z.string()])
@@ -75,6 +96,28 @@ const optionalNumber = (minVal: number, maxVal: number) =>
     .refine((v) => v === null || (!Number.isNaN(v) && v >= minVal && v <= maxVal), {
       message: `Must be a number between ${minVal} and ${maxVal}`,
     });
+
+const optionalStrictNumber = (minVal: number, maxVal: number) =>
+  z
+    .number({ message: `Must be a number between ${minVal} and ${maxVal}` })
+    .finite()
+    .min(minVal)
+    .max(maxVal)
+    .nullish()
+    .transform((v) => (v === undefined ? null : v));
+
+const nonEmptySafeImageRefSchema = z
+  .string()
+  .trim()
+  .min(1, 'Image reference cannot be empty')
+  .max(500, 'Image reference cannot exceed 500 characters')
+  .refine(
+    (val) => !/[\r\n]/.test(val) && !/^\s*(data|javascript|vbscript):/i.test(val),
+    {
+      message:
+        'Image references must not contain line breaks or data:/javascript:/vbscript: schemes',
+    },
+  );
 
 const safeImageRefSchema = z
   .string()
@@ -89,6 +132,27 @@ const safeImageRefSchema = z
         'Image references must not contain line breaks or data:/javascript:/vbscript: schemes',
     },
   );
+
+const safeSearchTagSchema = z
+  .string()
+  .trim()
+  .min(1, 'Search tag cannot be empty')
+  .max(40, 'Search tag cannot exceed 40 characters')
+  .refine((val) => !/[\r\n]/.test(val), {
+    message: 'Search tags must not contain line breaks',
+  });
+
+export const idParamSchema = z
+  .string()
+  .trim()
+  .regex(ID_REGEX, 'Identifier must be 1–128 alphanumeric, underscore, or hyphen characters');
+
+export const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(1, 'Idempotency key cannot be empty')
+  .max(128, 'Idempotency key cannot exceed 128 characters')
+  .regex(ID_REGEX, 'Idempotency key must contain only letters, numbers, underscores, and hyphens');
 
 export const categoryInputSchema = z.object({
   name: z.string().trim().min(1, 'Category name is required').max(100),
@@ -183,7 +247,8 @@ export const catalogueInputSchema = z.object({
 
 /**
  * Strict public/catalogue product schema.
- * Rejects confidential keys like `purchasePrice` via `.strict()`.
+ * Rejects confidential keys like `purchasePrice` via `.strict()`, enforces every numeric bound,
+ * and validates EVERY element of `additionalImageRefs` and `searchTags`.
  */
 export const productInputSchema = z
   .object({
@@ -193,43 +258,47 @@ export const productInputSchema = z
       .min(1, 'SKU is required')
       .max(64)
       .regex(SKU_REGEX, 'SKU may contain letters, numbers, dots, underscores, and hyphens'),
-    supplierProductCode: optionalTrimmedString(80),
-    name: z.string().trim().min(1, 'Product name is required').max(200),
+    supplierProductCode: optionalSingleLineString(80),
+    name: z
+      .string()
+      .trim()
+      .min(1, 'Product name is required')
+      .max(200)
+      .refine((val) => !/[\r\n]/.test(val), { message: 'Product name must not contain line breaks' }),
     description: optionalTrimmedString(2000),
     categoryId: z.string().trim().regex(ID_REGEX, 'Category is required'),
-    subcategoryId: optionalTrimmedString(128),
-    brandId: optionalTrimmedString(128),
-    supplierId: optionalTrimmedString(128),
-    catalogueId: optionalTrimmedString(128),
-    sourcePdfPageNumber: optionalNumber(1, 5000),
+    subcategoryId: optionalIdString(),
+    brandId: optionalIdString(),
+    supplierId: optionalIdString(),
+    catalogueId: optionalIdString(),
+    sourcePdfPageNumber: optionalStrictNumber(1, 5000),
     primaryImageRef: safeImageRefSchema
       .nullish()
       .transform((v) => (v && v.length > 0 ? v : null)),
     additionalImageRefs: z
-      .array(safeImageRefSchema)
+      .array(nonEmptySafeImageRefSchema)
       .max(12, 'Maximum 12 additional image references per product')
-      .default([])
-      .transform((arr) => arr.filter((item) => item.length > 0)),
-    colour: optionalTrimmedString(80),
-    designPattern: optionalTrimmedString(120),
-    material: optionalTrimmedString(120),
-    width: optionalNumber(0, 100000),
-    height: optionalNumber(0, 100000),
-    length: optionalNumber(0, 100000),
-    thickness: optionalNumber(0, 10000),
-    coverageArea: optionalNumber(0, 100000),
+      .default([]),
+    colour: optionalSingleLineString(80),
+    designPattern: optionalSingleLineString(120),
+    material: optionalSingleLineString(120),
+    width: optionalStrictNumber(0, 100000),
+    height: optionalStrictNumber(0, 100000),
+    length: optionalStrictNumber(0, 100000),
+    thickness: optionalStrictNumber(0, 10000),
+    coverageArea: optionalStrictNumber(0, 100000),
     measurementUnit: z
       .enum(['mm', 'cm', 'm', 'inch', 'ft'])
       .nullish()
       .transform((v) => v ?? null),
     sellingUnit: z.enum(['roll', 'panel', 'sheet', 'piece', 'sqft', 'rft']),
-    sellingPrice: optionalNumber(0, 100000000),
-    mrp: optionalNumber(0, 100000000),
-    gstRate: optionalNumber(0, 28),
-    stockQuantity: optionalNumber(0, 10000000),
-    minOrderQuantity: optionalNumber(1, 1000000),
+    sellingPrice: optionalStrictNumber(0, 100000000),
+    mrp: optionalStrictNumber(0, 100000000),
+    gstRate: optionalStrictNumber(0, 28),
+    stockQuantity: optionalStrictNumber(0, 10000000),
+    minOrderQuantity: optionalStrictNumber(1, 1000000),
     searchTags: z
-      .array(z.string().trim().min(1).max(40))
+      .array(safeSearchTagSchema)
       .max(20, 'Maximum 20 search tags per product')
       .default([]),
     status: z.enum(['draft', 'reviewed', 'published', 'archived']).default('draft'),
@@ -238,28 +307,65 @@ export const productInputSchema = z
 
 export const privatePricingInputSchema = z
   .object({
-    supplierId: optionalTrimmedString(128),
-    purchasePrice: optionalNumber(0, 100000000),
+    supplierId: optionalIdString(),
+    purchasePrice: optionalStrictNumber(0, 100000000),
     currency: z.enum(['INR', 'USD', 'EUR']).default('INR'),
-    supplierDiscountPercent: optionalNumber(0, 100),
+    supplierDiscountPercent: optionalStrictNumber(0, 100),
     confidentialNotes: optionalTrimmedString(1000),
   })
   .strict();
 
-export const productVariantInputSchema = z.object({
-  productId: z.string().trim().regex(ID_REGEX, 'Valid parent product ID required'),
-  variantSku: z.string().trim().min(1).max(64).regex(SKU_REGEX, 'Invalid variant SKU'),
-  label: z.string().trim().min(1, 'Variant label is required').max(120),
-  colour: optionalTrimmedString(80),
-  finish: optionalTrimmedString(80),
-  imageRef: safeImageRefSchema
-    .nullish()
-    .transform((v) => (v && v.length > 0 ? v : null)),
-  sellingPrice: optionalNumber(0, 100000000),
-  mrp: optionalNumber(0, 100000000),
-  stockQuantity: optionalNumber(0, 10000000),
-  status: z.enum(['draft', 'reviewed', 'published', 'archived']).default('draft'),
-});
+export const productCreateRequestSchema = z
+  .object({
+    product: productInputSchema,
+    privatePricing: privatePricingInputSchema.nullish(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
+  .strict();
+
+export const productUpdateRequestSchema = z
+  .object({
+    product: productInputSchema,
+    privatePricing: privatePricingInputSchema.nullish(),
+  })
+  .strict();
+
+export const productStatusUpdateSchema = z
+  .object({
+    status: z.enum(['draft', 'reviewed', 'published', 'archived']),
+    reason: optionalSingleLineString(240),
+  })
+  .strict();
+
+export const productVariantInputSchema = z
+  .object({
+    productId: z.string().trim().regex(ID_REGEX, 'Valid parent product ID required'),
+    variantSku: z.string().trim().min(1).max(64).regex(SKU_REGEX, 'Invalid variant SKU'),
+    label: z
+      .string()
+      .trim()
+      .min(1, 'Variant label is required')
+      .max(120)
+      .refine((val) => !/[\r\n]/.test(val), { message: 'Variant label must not contain line breaks' }),
+    colour: optionalSingleLineString(80),
+    finish: optionalSingleLineString(80),
+    imageRef: safeImageRefSchema
+      .nullish()
+      .transform((v) => (v && v.length > 0 ? v : null)),
+    sellingPrice: optionalStrictNumber(0, 100000000),
+    mrp: optionalStrictNumber(0, 100000000),
+    stockQuantity: optionalStrictNumber(0, 10000000),
+    status: z.enum(['draft', 'reviewed', 'published', 'archived']).default('draft'),
+  })
+  .strict();
+
+export const productVariantCreateRequestSchema = productVariantInputSchema
+  .omit({ productId: true })
+  .extend({
+    productId: z.string().trim().regex(ID_REGEX, 'Valid parent product ID required').optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
+  .strict();
 
 export const appSettingsInputSchema = z.object({
   defaultLocale: z.enum(['en', 'hi']),

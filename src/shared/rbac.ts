@@ -77,12 +77,79 @@ export function resolveUserRole(principal: AuthPrincipal | null): {
   };
 }
 
+export type PermissionAction =
+  | 'product:read'
+  | 'product:create'
+  | 'product:update'
+  | 'product:status_change'
+  | 'product:private_pricing_write'
+  | 'product:variant_write'
+  | 'product:bulk_validate'
+  | 'admin:manage';
+
+/**
+ * Explicit Role-Permission Matrix enforced on server-side API routes and reflected in UI controls.
+ *
+ * - super_admin: full catalogue, product, pricing, variant, validation, and admin management access
+ * - catalogue_admin: full catalogue, product, pricing, variant, and validation access (no admin management)
+ * - reviewer: read-only product access plus controlled product status transitions ONLY
+ * - viewer: no administrative permissions
+ */
+export const ROLE_PERMISSION_MATRIX: Readonly<
+  Record<UserRole, Readonly<Record<PermissionAction, boolean>>>
+> = {
+  super_admin: {
+    'product:read': true,
+    'product:create': true,
+    'product:update': true,
+    'product:status_change': true,
+    'product:private_pricing_write': true,
+    'product:variant_write': true,
+    'product:bulk_validate': true,
+    'admin:manage': true,
+  },
+  catalogue_admin: {
+    'product:read': true,
+    'product:create': true,
+    'product:update': true,
+    'product:status_change': true,
+    'product:private_pricing_write': true,
+    'product:variant_write': true,
+    'product:bulk_validate': true,
+    'admin:manage': false,
+  },
+  reviewer: {
+    'product:read': true,
+    'product:create': false,
+    'product:update': false,
+    'product:status_change': true,
+    'product:private_pricing_write': false,
+    'product:variant_write': false,
+    'product:bulk_validate': false,
+    'admin:manage': false,
+  },
+  viewer: {
+    'product:read': false,
+    'product:create': false,
+    'product:update': false,
+    'product:status_change': false,
+    'product:private_pricing_write': false,
+    'product:variant_write': false,
+    'product:bulk_validate': false,
+    'admin:manage': false,
+  },
+};
+
+export function hasPermission(role: UserRole, action: PermissionAction): boolean {
+  return ROLE_PERMISSION_MATRIX[role]?.[action] === true;
+}
+
 export function canPerformAdminMutation(role: UserRole): boolean {
   return role === 'super_admin' || role === 'catalogue_admin' || role === 'reviewer';
 }
 
 export function canManageAdmins(role: UserRole): boolean {
-  return role === 'super_admin';
+  return hasPermission(role, 'admin:manage');
 }
 
 export interface AdminMigrationRecord {

@@ -12,6 +12,7 @@
 import test, { after, afterEach, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
+import http from 'node:http';
 import path from 'path';
 import {
   assertFails,
@@ -46,9 +47,17 @@ import {
 import {
   deleteApp as deleteAdminApp,
   initializeApp as initializeAdminApp,
+  type App as AdminApp,
 } from 'firebase-admin/app';
-import { getFirestore as getAdminFirestoreSdk } from 'firebase-admin/firestore';
+import {
+  getFirestore as getAdminFirestoreSdk,
+  type Firestore as AdminFirestore,
+} from 'firebase-admin/firestore';
+import { createApp } from '../server';
+import type { TokenVerifier } from '../src/server/authMiddleware';
 import { INITIAL_CATEGORY_TEMPLATES, SCHEMA_VERSION } from '../src/types/domain';
+
+process.env.NODE_ENV = 'test';
 
 const ROOT = process.cwd();
 const PROJECT_ID = process.env.GCLOUD_PROJECT || 'demo-walldecor99-phase1a';
@@ -68,11 +77,22 @@ const VIEWER_UID = 'uid_viewer_non_admin';
 const UNVERIFIED_UID = 'uid_unverified_user';
 const DEFAULT_DB_ONLY_UID = 'uid_default_db_only_admin';
 
+const TOKEN_SUPER_ADMIN = 'emul-token-super-admin-0000001';
+const TOKEN_CATALOGUE_ADMIN = 'emul-token-catalogue-admin-002';
+const TOKEN_REVIEWER = 'emul-token-reviewer-0000000003';
+const TOKEN_INACTIVE_ADMIN = 'emul-token-inactive-admin-0004';
+const TOKEN_VIEWER = 'emul-token-viewer-000000000005';
+const TOKEN_UNVERIFIED_ADMIN = 'emul-token-unverified-admin-06';
+
 let testEnv: RulesTestEnvironment;
 let fsHost: { host: string; port: number };
 let stHost: { host: string; port: number };
 let appCounter = 0;
 const activeClientApps: FirebaseApp[] = [];
+let sharedAdminApp: AdminApp;
+let sharedAdminDb: AdminFirestore;
+let apiServer: http.Server;
+let apiBaseUrl: string;
 
 function parseHostPort(envVal: string | undefined, defaultHost: string, defaultPort: number) {
   if (!envVal) return { host: defaultHost, port: defaultPort };
@@ -168,6 +188,53 @@ async function assertPermissionDenied<T>(promise: Promise<T>, label: string): Pr
   );
 }
 
+const emulatorTokenVerifier: TokenVerifier = async (token: string) => {
+  if (token === TOKEN_SUPER_ADMIN) {
+    return { uid: SUPER_ADMIN_UID, email: 'owner@walldecor99.in', email_verified: true };
+  }
+  if (token === TOKEN_CATALOGUE_ADMIN) {
+    return { uid: CATALOGUE_ADMIN_UID, email: 'catalogue@walldecor99.in', email_verified: true };
+  }
+  if (token === TOKEN_REVIEWER) {
+    return { uid: REVIEWER_UID, email: 'reviewer@walldecor99.in', email_verified: true };
+  }
+  if (token === TOKEN_INACTIVE_ADMIN) {
+    return { uid: INACTIVE_ADMIN_UID, email: 'revoked@walldecor99.in', email_verified: true };
+  }
+  if (token === TOKEN_VIEWER) {
+    return { uid: VIEWER_UID, email: 'viewer@example.com', email_verified: true };
+  }
+  if (token === TOKEN_UNVERIFIED_ADMIN) {
+    return { uid: SUPER_ADMIN_UID, email: 'owner@walldecor99.in', email_verified: false };
+  }
+  throw new Error('Invalid emulator test token');
+};
+
+async function apiRequest(
+  method: string,
+  routePath: string,
+  options?: {
+    token?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+  },
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(options?.headers ?? {}),
+  };
+  if (options?.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+  const resp = await fetch(`${apiBaseUrl}${routePath}`, {
+    method,
+    headers,
+    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: resp.status, json };
+}
+
 before(async () => {
   fsHost = parseHostPort(process.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1', 8080);
   stHost = parseHostPort(process.env.FIREBASE_STORAGE_EMULATOR_HOST, '127.0.0.1', 9199);
@@ -185,13 +252,30 @@ before(async () => {
       rules: STORAGE_RULES,
     },
   });
+
+  // Boot the real Express API backed by Admin SDK targeting the exact named Firestore Emulator DB
+  sharedAdminApp = initializeAdminApp({ projectId: PROJECT_ID }, 'wd99_emul_express_admin');
+  sharedAdminDb = getAdminFirestoreSdk(sharedAdminApp, NAMED_DATABASE_ID);
+  const app = createApp({
+    verifier: emulatorTokenVerifier,
+    firestore: sharedAdminDb,
+    rateLimitMaxRequests: 1000,
+    rateLimitWindowMs: 60_000,
+  });
+  apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+  const address = apiServer.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to bind emulator API test server');
+  }
+  apiBaseUrl = `http://127.0.0.1:${address.port}`;
 });
 
 beforeEach(async () => {
   await testEnv.clearFirestore();
   await clearNamedDatabase(NAMED_DATABASE_ID);
 
-  // Seed trusted /admins/{uid} records and the 9 configurable categories into the exact named DB
+  // Seed trusted /admins/{uid} records, 9 configurable categories, and sample reference entities
   const { db } = createTestClients('owner', NAMED_DATABASE_ID);
 
   await setDoc(doc(db, 'admins', SUPER_ADMIN_UID), {
@@ -256,6 +340,86 @@ beforeEach(async () => {
       schemaVersion: SCHEMA_VERSION,
     });
   });
+
+  // Related master data entities used for referential integrity verification
+  batch.set(doc(db, 'subcategories', 'sub_textured_linen'), {
+    id: 'sub_textured_linen',
+    categoryId: 'cat_wallpaper',
+    name: 'Textured Linen',
+    nameHi: null,
+    slug: 'textured-linen',
+    description: 'Non-woven textured linen wallpapers',
+    sortOrder: 1,
+    isArchived: false,
+    createdBy: SUPER_ADMIN_UID,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    schemaVersion: SCHEMA_VERSION,
+  });
+  batch.set(doc(db, 'subcategories', 'sub_fluted_wood'), {
+    id: 'sub_fluted_wood',
+    categoryId: 'cat_wall_panels',
+    name: 'Fluted Wood',
+    nameHi: null,
+    slug: 'fluted-wood',
+    description: 'Architectural fluted wall panels',
+    sortOrder: 1,
+    isArchived: false,
+    createdBy: SUPER_ADMIN_UID,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    schemaVersion: SCHEMA_VERSION,
+  });
+  batch.set(doc(db, 'brands', 'brd_atelier'), {
+    id: 'brd_atelier',
+    name: 'Atelier Surfaces',
+    code: 'ATELIER',
+    originCountry: 'India',
+    website: 'https://atelier.example.in',
+    defaultSupplierId: 'sup_delhi_01',
+    description: 'Architectural wallpaper & panel studio',
+    isArchived: false,
+    createdBy: SUPER_ADMIN_UID,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    schemaVersion: SCHEMA_VERSION,
+  });
+  batch.set(doc(db, 'suppliers', 'sup_delhi_01'), {
+    id: 'sup_delhi_01',
+    name: 'Kirti Interior Distributors',
+    code: 'KIRTI_DEL',
+    contactPerson: 'Rajesh Verma',
+    phone: '+91-9811000000',
+    email: 'orders@kirti.example.in',
+    gstin: null,
+    city: 'New Delhi',
+    state: 'Delhi',
+    paymentTerms: 'Net 30',
+    notes: null,
+    isArchived: false,
+    createdBy: SUPER_ADMIN_UID,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    schemaVersion: SCHEMA_VERSION,
+  });
+  batch.set(doc(db, 'catalogues', 'catlg_spring_2026'), {
+    id: 'catlg_spring_2026',
+    title: 'Spring Architectural Collection 2026',
+    code: 'SPRING_2026',
+    supplierId: 'sup_delhi_01',
+    brandId: 'brd_atelier',
+    categoryId: 'cat_wallpaper',
+    editionYear: 2026,
+    pageCount: 120,
+    sourcePdfStoragePath: null,
+    status: 'active',
+    notes: null,
+    createdBy: SUPER_ADMIN_UID,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    schemaVersion: SCHEMA_VERSION,
+  });
+
   await batch.commit();
 });
 
@@ -269,6 +433,12 @@ afterEach(async () => {
 });
 
 after(async () => {
+  if (apiServer) {
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+  }
+  if (sharedAdminApp) {
+    await deleteAdminApp(sharedAdminApp).catch(() => {});
+  }
   if (testEnv) {
     await testEnv.cleanup();
   }
@@ -471,279 +641,509 @@ test('4. Admin migration security: unauthorized users cannot repeat admin migrat
   );
 });
 
-test('5. Product CRUD: minimum & fully populated 35-field create/update, status-only update, category integrity on create/update, immutable fields, and delete protection', async () => {
+test('5. Server-side Product CRUD: minimum & fully populated 35-field create/update, related entity reference integrity, reviewer status transitions, variants, and audit logs', async () => {
   const { db: adminDb } = authClients(CATALOGUE_ADMIN_UID, 'catalogue@walldecor99.in', true);
 
-  // Orphaned product with non-existent categoryId must fail with PERMISSION_DENIED
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_orphan_cat'), {
-      id: 'prd_orphan_cat',
-      sku: 'WD99-ORPHAN-1',
-      name: 'Orphan Category Product',
-      categoryId: 'cat_does_not_exist',
-      sellingUnit: 'roll',
+  // 1. Invalid category & related entity references MUST fail with HTTP 400 invalid_reference
+  const badCategoryRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-ORPHAN-1',
+        name: 'Orphan Category Product',
+        categoryId: 'cat_does_not_exist',
+        sellingUnit: 'roll',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(badCategoryRes.status, 400);
+  assert.equal(badCategoryRes.json.error, 'invalid_reference');
+
+  const mismatchedSubRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-MISMATCH-SUB',
+        name: 'Wrong Category Subcategory',
+        categoryId: 'cat_wallpaper',
+        subcategoryId: 'sub_fluted_wood', // belongs to cat_wall_panels
+        sellingUnit: 'roll',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(mismatchedSubRes.status, 400);
+  assert.equal(mismatchedSubRes.json.error, 'invalid_reference');
+
+  for (const [field, val] of [
+    ['brandId', 'brd_nonexistent'],
+    ['supplierId', 'sup_nonexistent'],
+    ['catalogueId', 'catlg_nonexistent'],
+  ] as const) {
+    const badRef = await apiRequest('POST', '/api/v1/products', {
+      token: TOKEN_CATALOGUE_ADMIN,
+      body: {
+        product: {
+          sku: `WD99-BAD-${field.toUpperCase()}`,
+          name: `Bad ${field}`,
+          categoryId: 'cat_wallpaper',
+          [field]: val,
+          sellingUnit: 'roll',
+          status: 'draft',
+        },
+      },
+    });
+    assert.equal(badRef.status, 400);
+    assert.equal(badRef.json.error, 'invalid_reference');
+  }
+
+  // 2. Minimum valid product creation via server API succeeds (201) + persists to named Firestore DB
+  const minCreate = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-MIN-001',
+        name: 'Minimal Linen Roll',
+        categoryId: 'cat_wallpaper',
+        sellingUnit: 'roll',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(minCreate.status, 201);
+  const minProductId = String(minCreate.json.productId);
+  const minAuditLogId = String(minCreate.json.auditLogId);
+  assert.ok(minProductId.startsWith('prd_'));
+
+  const minDocSnap = await assertSucceeds(getDoc(doc(adminDb, 'products', minProductId)));
+  assert.equal(minDocSnap.exists(), true);
+  assert.equal(minDocSnap.data()?.sku, 'WD99-MIN-001');
+  assert.equal(minDocSnap.data()?.createdBy, CATALOGUE_ADMIN_UID);
+  assert.equal(minDocSnap.data()?.variantCount, 0);
+  assert.equal(minDocSnap.data()?.schemaVersion, SCHEMA_VERSION);
+  assert.equal('purchasePrice' in (minDocSnap.data() ?? {}), false);
+
+  const minAuditSnap = await assertSucceeds(getDoc(doc(adminDb, 'auditLogs', minAuditLogId)));
+  assert.equal(minAuditSnap.exists(), true);
+  assert.equal(minAuditSnap.data()?.action, 'product.create');
+  assert.equal(minAuditSnap.data()?.actorUid, CATALOGUE_ADMIN_UID);
+
+  // 3. Fully populated 35-field product creation with all valid related refs succeeds (201)
+  const fullCreate = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-WP-001',
+        supplierProductCode: 'SUP-001',
+        name: 'Travertine Linen Wallpaper',
+        description: 'Textured heavy vinyl-backed linen wallpaper.',
+        categoryId: 'cat_wallpaper',
+        subcategoryId: 'sub_textured_linen',
+        brandId: 'brd_atelier',
+        supplierId: 'sup_delhi_01',
+        catalogueId: 'catlg_spring_2026',
+        sourcePdfPageNumber: 12,
+        primaryImageRef: 'optimized-web/prd_crud_001/main.webp',
+        additionalImageRefs: [
+          'optimized-web/prd_crud_001/angle_1.webp',
+          'optimized-web/prd_crud_001/angle_2.webp',
+        ],
+        colour: 'Warm Ivory',
+        designPattern: 'Linen Weave',
+        material: 'Non-Woven Vinyl',
+        width: 53,
+        height: 1000,
+        length: 1000,
+        thickness: 0.6,
+        coverageArea: 57,
+        measurementUnit: 'cm',
+        sellingUnit: 'roll',
+        sellingPrice: 2800,
+        mrp: 3500,
+        gstRate: 18,
+        stockQuantity: 120,
+        minOrderQuantity: 1,
+        searchTags: ['linen', 'ivory', 'wallpaper'],
+        status: 'draft',
+      },
+      privatePricing: {
+        supplierId: 'sup_delhi_01',
+        purchasePrice: 1400,
+        currency: 'INR',
+        supplierDiscountPercent: 10,
+        confidentialNotes: 'Direct factory slab.',
+      },
+    },
+  });
+  assert.equal(fullCreate.status, 201);
+  const fullProductId = String(fullCreate.json.productId);
+  const fullSnapBefore = await assertSucceeds(getDoc(doc(adminDb, 'products', fullProductId)));
+  const fullDataBefore = fullSnapBefore.data() ?? {};
+  assert.equal(Object.keys(fullDataBefore).length, 35);
+  assert.equal(fullDataBefore.sku, 'WD99-WP-001');
+  assert.equal(fullDataBefore.createdBy, CATALOGUE_ADMIN_UID);
+  const originalCreatedAtMillis = fullDataBefore.createdAt.toMillis();
+
+  // 4. Reviewer performs status-only transitions via PATCH /api/v1/products/:id/status
+  const reviewPatch = await apiRequest('PATCH', `/api/v1/products/${fullProductId}/status`, {
+    token: TOKEN_REVIEWER,
+    body: { status: 'reviewed', reason: 'Verified catalogue specifications' },
+  });
+  assert.equal(reviewPatch.status, 200);
+  assert.equal(reviewPatch.json.previousStatus, 'draft');
+  assert.equal(reviewPatch.json.status, 'reviewed');
+
+  const reviewAudit = await assertSucceeds(
+    getDoc(doc(adminDb, 'auditLogs', String(reviewPatch.json.auditLogId))),
+  );
+  assert.equal(reviewAudit.data()?.action, 'product.status_change');
+  assert.equal(reviewAudit.data()?.actorUid, REVIEWER_UID);
+
+  // 5. Full product update via PUT /api/v1/products/:id (including valid category transfer) preserves immutable fields
+  const updateRes = await apiRequest('PUT', `/api/v1/products/${fullProductId}`, {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-WP-001',
+        supplierProductCode: 'SUP-001-REV2',
+        name: 'Travertine Linen Fluted Panel',
+        description: 'Updated panel specification.',
+        categoryId: 'cat_wall_panels',
+        subcategoryId: 'sub_fluted_wood',
+        brandId: 'brd_atelier',
+        supplierId: 'sup_delhi_01',
+        catalogueId: 'catlg_spring_2026',
+        sourcePdfPageNumber: 14,
+        primaryImageRef: 'optimized-web/prd_crud_001/main_v2.webp',
+        additionalImageRefs: ['optimized-web/prd_crud_001/angle_1.webp'],
+        colour: 'Warm Ivory',
+        designPattern: 'Fluted Vertical',
+        material: 'WPC Louver',
+        width: 16,
+        height: 290,
+        length: 290,
+        thickness: 2.4,
+        coverageArea: 5,
+        measurementUnit: 'cm',
+        sellingUnit: 'panel',
+        sellingPrice: 2950,
+        mrp: 3600,
+        gstRate: 18,
+        stockQuantity: 90,
+        minOrderQuantity: 2,
+        searchTags: ['linen', 'ivory', 'panel', 'fluted'],
+        status: 'published',
+      },
+      privatePricing: {
+        supplierId: 'sup_delhi_01',
+        purchasePrice: 1550,
+        currency: 'INR',
+        supplierDiscountPercent: 8,
+        confidentialNotes: 'Updated wholesale slab.',
+      },
+    },
+  });
+  assert.equal(updateRes.status, 200);
+
+  const fullSnapAfter = await assertSucceeds(getDoc(doc(adminDb, 'products', fullProductId)));
+  const fullDataAfter = fullSnapAfter.data() ?? {};
+  assert.equal(fullDataAfter.id, fullProductId);
+  assert.equal(fullDataAfter.createdBy, CATALOGUE_ADMIN_UID); // immutable even when super_admin updates!
+  assert.equal(fullDataAfter.createdAt.toMillis(), originalCreatedAtMillis);
+  assert.equal(fullDataAfter.schemaVersion, SCHEMA_VERSION);
+  assert.equal(fullDataAfter.categoryId, 'cat_wall_panels');
+  assert.equal(fullDataAfter.status, 'published');
+
+  // Invalid category reference on update MUST fail with HTTP 400 invalid_reference
+  const badUpdateCat = await apiRequest('PUT', `/api/v1/products/${fullProductId}`, {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-WP-001',
+        name: 'Bad Category Transfer',
+        categoryId: 'cat_nonexistent_orphan',
+        sellingUnit: 'panel',
+        status: 'published',
+      },
+    },
+  });
+  assert.equal(badUpdateCat.status, 400);
+  assert.equal(badUpdateCat.json.error, 'invalid_reference');
+
+  // 6. Variant create & delete atomically increment/decrement parent variantCount and write audit logs
+  const varCreate = await apiRequest('POST', `/api/v1/products/${fullProductId}/variants`, {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_var_001' },
+    body: {
+      variantSku: 'WD99-WP-001-SAND',
+      label: 'Sand Beige',
+      colour: 'Sand',
+      finish: 'Matte',
+      sellingPrice: 3000,
+      mrp: 3700,
+      stockQuantity: 40,
       status: 'draft',
-      createdBy: CATALOGUE_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-    'orphan category on product create',
-  );
+    },
+  });
+  assert.equal(varCreate.status, 201);
+  const variantId = String(varCreate.json.variantId);
 
-  // Minimum valid product create + status-only update succeeds
-  await assertSucceeds(
-    setDoc(doc(adminDb, 'products', 'prd_min_001'), {
-      id: 'prd_min_001',
-      sku: 'WD99-MIN-001',
-      name: 'Minimal Linen Roll',
-      categoryId: 'cat_wallpaper',
-      sellingUnit: 'roll',
-      status: 'draft',
-      createdBy: CATALOGUE_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-  );
-  await assertSucceeds(
-    updateDoc(doc(adminDb, 'products', 'prd_min_001'), {
-      status: 'reviewed',
-      updatedAt: serverTimestamp(),
-    }),
-  );
+  const afterVarCreate = await assertSucceeds(getDoc(doc(adminDb, 'products', fullProductId)));
+  assert.equal(afterVarCreate.data()?.variantCount, 1);
 
-  // Fully populated 35-field product (ALL 35 fields non-null) create succeeds well below 1,000 expressions
-  await assertSucceeds(
-    setDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      id: 'prd_crud_001',
-      sku: 'WD99-WP-001',
-      supplierProductCode: 'SUP-001',
-      name: 'Travertine Linen Wallpaper',
-      description: 'Textured heavy vinyl-backed linen wallpaper.',
-      categoryId: 'cat_wallpaper',
-      subcategoryId: 'sub_textured_linen',
-      brandId: 'brd_atelier',
-      supplierId: 'sup_delhi_01',
-      catalogueId: 'catlg_spring_2026',
-      sourcePdfPageNumber: 12,
-      primaryImageRef: 'optimized-web/prd_crud_001/main.webp',
-      additionalImageRefs: [
-        'optimized-web/prd_crud_001/angle_1.webp',
-        'optimized-web/prd_crud_001/angle_2.webp',
-      ],
-      colour: 'Warm Ivory',
-      designPattern: 'Linen Weave',
-      material: 'Non-Woven Vinyl',
-      width: 53,
-      height: 1000,
-      length: 1000,
-      thickness: 0.6,
-      coverageArea: 57,
-      measurementUnit: 'cm',
-      sellingUnit: 'roll',
-      sellingPrice: 2800,
-      mrp: 3500,
-      gstRate: 18,
-      stockQuantity: 120,
-      minOrderQuantity: 1,
-      variantCount: 2,
-      searchTags: ['linen', 'ivory', 'wallpaper'],
-      status: 'draft',
-      createdBy: CATALOGUE_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
+  const varDelete = await apiRequest(
+    'DELETE',
+    `/api/v1/products/${fullProductId}/variants/${variantId}`,
+    { token: TOKEN_CATALOGUE_ADMIN },
   );
+  assert.equal(varDelete.status, 200);
 
-  // Read & status-only transitions succeed
-  const fetched = await assertSucceeds(getDoc(doc(adminDb, 'products', 'prd_crud_001')));
-  assert.equal(fetched.data()?.sku, 'WD99-WP-001');
-
-  await assertSucceeds(
-    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      status: 'reviewed',
-      updatedAt: serverTimestamp(),
-    }),
-  );
-  await assertSucceeds(
-    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      status: 'published',
-      updatedAt: serverTimestamp(),
-    }),
-  );
-
-  // Full product edit + valid category transfer to another existing category succeeds
-  await assertSucceeds(
-    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      name: 'Travertine Linen Fluted Panel',
-      categoryId: 'cat_wall_panels',
-      sellingPrice: 2950,
-      searchTags: ['linen', 'ivory', 'panel', 'fluted'],
-      updatedAt: serverTimestamp(),
-    }),
-  );
-
-  // Changing categoryId to a non-existent category MUST fail (prevents orphan category reference on update)
-  await assertPermissionDenied(
-    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      categoryId: 'cat_nonexistent_orphan',
-      updatedAt: serverTimestamp(),
-    }),
-    'orphan category on product update',
-  );
-
-  // Immutable createdBy, id, schemaVersion tampering and hard delete are blocked
-  await assertPermissionDenied(
-    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      createdBy: SUPER_ADMIN_UID,
-      updatedAt: serverTimestamp(),
-    }),
-    'immutable createdBy tamper',
-  );
-  await assertPermissionDenied(
-    updateDoc(doc(adminDb, 'products', 'prd_crud_001'), {
-      schemaVersion: 2,
-      updatedAt: serverTimestamp(),
-    }),
-    'immutable schemaVersion tamper',
-  );
-  await assertPermissionDenied(
-    deleteDoc(doc(adminDb, 'products', 'prd_crud_001')),
-    'product hard delete',
-  );
+  const afterVarDelete = await assertSucceeds(getDoc(doc(adminDb, 'products', fullProductId)));
+  assert.equal(afterVarDelete.data()?.variantCount, 0);
 });
 
-test('6. Maximum product payload: passes at exact 35-field ceilings (create & update) and rejects oversized arrays, invalid types, unsafe image refs, and embedded newline bypasses', async () => {
-  const { db: adminDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', true);
-
-  // Maximum valid 35-field payload (ALL 35 fields non-null at exact schema ceilings) on CREATE
-  await assertSucceeds(
-    setDoc(doc(adminDb, 'products', 'prd_max_valid'), {
-      id: 'prd_max_valid',
-      sku: 'A'.repeat(64),
-      supplierProductCode: 'B'.repeat(80),
-      name: 'N'.repeat(200),
-      description: 'D'.repeat(2000),
+test('6. Maximum 35-field product payload boundaries, invalid middle array elements, embedded newlines, and unsafe URLs', async () => {
+  // Seed exact 128-char referenced entities for maximum-ceiling 35-field test
+  const maxSubId = 'S'.repeat(128);
+  const maxBrandId = 'R'.repeat(128);
+  const maxSupId = 'U'.repeat(128);
+  const maxCatlgId = 'C'.repeat(128);
+  const { db: ownerDb } = createTestClients('owner', NAMED_DATABASE_ID);
+  await Promise.all([
+    setDoc(doc(ownerDb, 'subcategories', maxSubId), {
+      id: maxSubId,
       categoryId: 'cat_wall_panels',
-      subcategoryId: 'S'.repeat(128),
-      brandId: 'R'.repeat(128),
-      supplierId: 'U'.repeat(128),
-      catalogueId: 'C'.repeat(128),
-      sourcePdfPageNumber: 5000,
-      primaryImageRef: 'optimized-web/prd_max_valid/hero.webp',
-      additionalImageRefs: Array.from(
-        { length: 12 },
-        (_, i) => `optimized-web/prd_max_valid/alt_${i}.webp`,
-      ),
-      colour: 'C'.repeat(80),
-      designPattern: 'P'.repeat(120),
-      material: 'M'.repeat(120),
-      width: 100000,
-      height: 100000,
-      length: 100000,
-      thickness: 10000,
-      coverageArea: 100000,
-      measurementUnit: 'mm',
-      sellingUnit: 'panel',
-      sellingPrice: 100000000,
-      mrp: 100000000,
-      gstRate: 28,
-      stockQuantity: 10000000,
-      minOrderQuantity: 1000000,
-      variantCount: 500,
-      searchTags: Array.from({ length: 20 }, (_, i) => `tag_${String(i).padStart(2, '0')}_${'t'.repeat(30)}`),
-      status: 'reviewed',
+      name: 'Max Sub',
+      nameHi: null,
+      slug: 'max-sub',
+      description: null,
+      sortOrder: 99,
+      isArchived: false,
       createdBy: SUPER_ADMIN_UID,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
-  );
-
-  // Maximum valid 35-field payload on UPDATE (including category transfer + full ceiling arrays)
-  await assertSucceeds(
-    updateDoc(doc(adminDb, 'products', 'prd_max_valid'), {
-      categoryId: 'cat_wallpaper',
-      sellingPrice: 99999999,
-      status: 'published',
-      updatedAt: serverTimestamp(),
-    }),
-  );
-
-  // Exceeding 20 searchTags must fail with PERMISSION_DENIED
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_too_many_tags'), {
-      id: 'prd_too_many_tags',
-      sku: 'WD99-OVER-TAGS',
-      name: 'Tag Overflow',
-      categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      searchTags: Array.from({ length: 21 }, (_, i) => `tag_${i}`),
-      status: 'draft',
+    setDoc(doc(ownerDb, 'brands', maxBrandId), {
+      id: maxBrandId,
+      name: 'Max Brand',
+      code: 'MAX_BRAND',
+      originCountry: null,
+      website: null,
+      defaultSupplierId: null,
+      description: null,
+      isArchived: false,
       createdBy: SUPER_ADMIN_UID,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
-    'searchTags > 20',
-  );
-
-  // Exceeding 12 additionalImageRefs must fail with PERMISSION_DENIED
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_too_many_imgs'), {
-      id: 'prd_too_many_imgs',
-      sku: 'WD99-OVER-IMGS',
-      name: 'Image Overflow',
-      categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      additionalImageRefs: Array.from({ length: 13 }, (_, i) => `optimized-web/x/img_${i}.webp`),
-      status: 'draft',
+    setDoc(doc(ownerDb, 'suppliers', maxSupId), {
+      id: maxSupId,
+      name: 'Max Supplier',
+      code: 'MAX_SUP',
+      contactPerson: null,
+      phone: null,
+      email: null,
+      gstin: null,
+      city: null,
+      state: null,
+      paymentTerms: null,
+      notes: null,
+      isArchived: false,
       createdBy: SUPER_ADMIN_UID,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
-    'additionalImageRefs > 12',
-  );
-
-  // Invalid field types (string instead of number, non-list arrays) must fail with PERMISSION_DENIED
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_bad_num_type'), {
-      id: 'prd_bad_num_type',
-      sku: 'WD99-BAD-TYPE',
-      name: 'Bad Numeric Type',
+    setDoc(doc(ownerDb, 'catalogues', maxCatlgId), {
+      id: maxCatlgId,
+      title: 'Max Catalogue',
+      code: 'MAX_CATLG',
+      supplierId: maxSupId,
+      brandId: maxBrandId,
       categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      width: '53',
-      status: 'draft',
+      editionYear: 2026,
+      pageCount: 5000,
+      sourcePdfStoragePath: null,
+      status: 'active',
+      notes: null,
       createdBy: SUPER_ADMIN_UID,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
-    'invalid string width',
-  );
+  ]);
 
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_bad_tags_type'), {
-      id: 'prd_bad_tags_type',
-      sku: 'WD99-BAD-TAGS',
-      name: 'Bad Tags Type',
-      categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      searchTags: 'not-a-list',
-      status: 'draft',
-      createdBy: SUPER_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-    'non-list searchTags',
-  );
+  const maxProductPayload = {
+    sku: 'A'.repeat(64),
+    supplierProductCode: 'B'.repeat(80),
+    name: 'N'.repeat(200),
+    description: 'D'.repeat(2000),
+    categoryId: 'cat_wall_panels',
+    subcategoryId: maxSubId,
+    brandId: maxBrandId,
+    supplierId: maxSupId,
+    catalogueId: maxCatlgId,
+    sourcePdfPageNumber: 5000,
+    primaryImageRef: 'optimized-web/prd_max_valid/hero.webp',
+    additionalImageRefs: Array.from(
+      { length: 12 },
+      (_, i) => `optimized-web/prd_max_valid/alt_${i}.webp`,
+    ),
+    colour: 'C'.repeat(80),
+    designPattern: 'P'.repeat(120),
+    material: 'M'.repeat(120),
+    width: 100000,
+    height: 100000,
+    length: 100000,
+    thickness: 10000,
+    coverageArea: 100000,
+    measurementUnit: 'mm',
+    sellingUnit: 'panel',
+    sellingPrice: 100000000,
+    mrp: 100000000,
+    gstRate: 28,
+    stockQuantity: 10000000,
+    minOrderQuantity: 1000000,
+    searchTags: Array.from({ length: 20 }, (_, i) => `tag_${String(i).padStart(2, '0')}_${'t'.repeat(33)}`),
+    status: 'reviewed',
+  };
 
-  // Unsafe image refs (data:, uppercase DATA:, javascript:, vbscript:, tail element) must fail
+  // Exact 35-field ceiling CREATE succeeds (201) — zero Firestore rules expression limit ever hit!
+  const maxCreate = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: maxProductPayload,
+      privatePricing: {
+        supplierId: maxSupId,
+        purchasePrice: 50000000,
+        currency: 'INR',
+        supplierDiscountPercent: 100,
+        confidentialNotes: 'X'.repeat(1000),
+      },
+    },
+  });
+  assert.equal(maxCreate.status, 201);
+  const maxProductId = String(maxCreate.json.productId);
+
+  // Exact 35-field ceiling UPDATE (including valid category transfer) succeeds (200)
+  const maxUpdate = await apiRequest('PUT', `/api/v1/products/${maxProductId}`, {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        ...maxProductPayload,
+        categoryId: 'cat_wallpaper',
+        subcategoryId: 'sub_textured_linen',
+        sellingPrice: 99999999,
+        status: 'published',
+      },
+    },
+  });
+  assert.equal(maxUpdate.status, 200);
+
+  // Boundary overflows (+1 over array/string/numeric ceilings) -> 400
+  const tooManyTags = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-OVER-TAGS',
+        name: 'Tag Overflow',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        searchTags: Array.from({ length: 21 }, (_, i) => `tag_${i}`),
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(tooManyTags.status, 400);
+
+  const tooManyImgs = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-OVER-IMGS',
+        name: 'Image Overflow',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        additionalImageRefs: Array.from({ length: 13 }, (_, i) => `optimized-web/x/img_${i}.webp`),
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(tooManyImgs.status, 400);
+
+  const badNumType = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-BAD-TYPE',
+        name: 'Bad Numeric Type',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        width: '53',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(badNumType.status, 400);
+
+  // Invalid MIDDLE elements in additionalImageRefs (index 5 of 10) -> 400
+  const middleBadImgs = Array.from({ length: 10 }, (_, i) => `optimized-web/p/img_${i}.webp`);
+  middleBadImgs[5] = 'data:image/png;base64,\nevilMiddle';
+  const badMiddleImgRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-MID-IMG-1',
+        name: 'Middle Image Attack',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        additionalImageRefs: middleBadImgs,
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(badMiddleImgRes.status, 400);
+
+  // Invalid MIDDLE element in searchTags (index 7 of 15 with embedded newline) -> 400
+  const middleBadTags = Array.from({ length: 15 }, (_, i) => `tag_${i}`);
+  middleBadTags[7] = 'bad\ninjected_tag';
+  const badMiddleTagRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-MID-TAG-1',
+        name: 'Middle Tag Attack',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        searchTags: middleBadTags,
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(badMiddleTagRes.status, 400);
+
+  // Invalid MIDDLE element in searchTags (> 40 chars) -> 400
+  const middleLongTags = Array.from({ length: 15 }, (_, i) => `tag_${i}`);
+  middleLongTags[8] = 'z'.repeat(41);
+  const badMiddleLongTagRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-MID-TAG-2',
+        name: 'Middle Tag Overflow',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        searchTags: middleLongTags,
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(badMiddleLongTagRes.status, 400);
+
+  // Unsafe primaryImageRef schemes & embedded newlines -> 400
   for (const [suffix, badRef] of [
     ['base64', 'data:image/png;base64,iVBORw0KGgo='],
     ['upper_data', 'DATA:image/png;base64,iVBORw0KGgo='],
@@ -753,176 +1153,147 @@ test('6. Maximum product payload: passes at exact 35-field ceilings (create & up
     ['nl_js', 'javascript:alert(1)\nconsole.log(2)'],
     ['nl_path', 'optimized-web/prd/main.webp\nX-Injected: 1'],
   ] as const) {
-    await assertPermissionDenied(
-      setDoc(doc(adminDb, 'products', `prd_img_${suffix}`), {
-        id: `prd_img_${suffix}`,
-        sku: `WD99-IMG-${suffix.toUpperCase()}`,
-        name: `Unsafe Image ${suffix}`,
-        categoryId: 'cat_wall_panels',
-        sellingUnit: 'panel',
-        primaryImageRef: badRef,
-        status: 'draft',
-        createdBy: SUPER_ADMIN_UID,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-      `unsafe primaryImageRef (${suffix})`,
-    );
+    const res = await apiRequest('POST', '/api/v1/products', {
+      token: TOKEN_SUPER_ADMIN,
+      body: {
+        product: {
+          sku: `WD99-IMG-${suffix.toUpperCase()}`,
+          name: `Unsafe Image ${suffix}`,
+          categoryId: 'cat_wall_panels',
+          sellingUnit: 'panel',
+          primaryImageRef: badRef,
+          status: 'draft',
+        },
+      },
+    });
+    assert.equal(res.status, 400, `Expected 400 for unsafe primaryImageRef (${suffix})`);
   }
 
-  // Unsafe tail element in additionalImageRefs must fail
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_bad_tail_img'), {
-      id: 'prd_bad_tail_img',
-      sku: 'WD99-TAIL-IMG',
-      name: 'Tail Unsafe Image',
-      categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      additionalImageRefs: [
-        'optimized-web/prd/valid.webp',
-        'data:image/png;base64,\nevil',
-      ],
-      status: 'draft',
-      createdBy: SUPER_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-    'unsafe tail additionalImageRef with newline',
-  );
-
-  // Embedded newline bypass attempt in SKU must fail
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', 'prd_nl_sku'), {
-      id: 'prd_nl_sku',
-      sku: 'WD99-OK\nINJECTED',
-      name: 'Newline SKU',
-      categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      status: 'draft',
-      createdBy: SUPER_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-    'embedded newline in SKU',
-  );
-
-  // Oversized doc ID (> 128 chars) must fail with PERMISSION_DENIED
-  const oversizedId = 'p'.repeat(140);
-  await assertPermissionDenied(
-    setDoc(doc(adminDb, 'products', oversizedId), {
-      id: oversizedId,
-      sku: 'WD99-BIG-ID',
-      name: 'Oversized ID',
-      categoryId: 'cat_wall_panels',
-      sellingUnit: 'panel',
-      status: 'draft',
-      createdBy: SUPER_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-    'oversized product doc ID',
-  );
+  // Embedded newline in SKU or product name -> 400
+  const nlSkuRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_SUPER_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-OK\nINJECTED',
+        name: 'Newline SKU',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(nlSkuRes.status, 400);
 });
 
-test('7. Private purchase prices: ghost field blocked on /products, orphan pricing blocked, viewer denied, atomic batch allowed for admin', async () => {
+test('7. Private purchase pricing protection: ghost field blocked on /products, stored only in isolated subcollection, admin read allowed, viewer/unauth denied, direct client writes denied', async () => {
   const { db: adminDb } = authClients(CATALOGUE_ADMIN_UID, 'catalogue@walldecor99.in', true);
+  const { db: superAdminDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', true);
   const { db: viewerDb } = authClients(VIEWER_UID, 'viewer@example.com', true);
   const { db: unauthDb } = createTestClients(undefined);
 
-  // Ghost purchasePrice field on /products/{id} must fail
-  await assertFails(
-    setDoc(doc(adminDb, 'products', 'prd_ghost_cost'), {
-      id: 'prd_ghost_cost',
-      sku: 'WD99-GHOST-1',
-      name: 'Invalid Ghost Cost',
-      categoryId: 'cat_wallpaper',
-      sellingUnit: 'roll',
-      purchasePrice: 900,
-      status: 'draft',
-      createdBy: CATALOGUE_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-  );
-
-  // Orphaned privatePricing without parent product must fail (existsAfter)
-  await assertFails(
-    setDoc(doc(adminDb, 'products', 'prd_nonexistent', 'privatePricing', 'pricing'), {
-      productId: 'prd_nonexistent',
-      supplierId: null,
-      purchasePrice: 1200,
-      currency: 'INR',
-      supplierDiscountPercent: 5,
-      confidentialNotes: null,
-      updatedBy: CATALOGUE_ADMIN_UID,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      schemaVersion: SCHEMA_VERSION,
-    }),
-  );
-
-  // Atomic batch creation of product + isolated privatePricing must succeed
-  const batch = writeBatch(adminDb);
-  batch.set(doc(adminDb, 'products', 'prd_priced_001'), {
-    id: 'prd_priced_001',
-    sku: 'WD99-PR-001',
-    name: 'Fluted Walnut Panel',
-    categoryId: 'cat_wall_panels',
-    sellingUnit: 'panel',
-    sellingPrice: 3200,
-    mrp: 4000,
-    gstRate: 18,
-    status: 'draft',
-    createdBy: CATALOGUE_ADMIN_UID,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    schemaVersion: SCHEMA_VERSION,
+  // 1. Ghost purchasePrice field on /products rejected with 400 by server API
+  const ghostRes = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-GHOST-1',
+        name: 'Invalid Ghost Cost',
+        categoryId: 'cat_wallpaper',
+        sellingUnit: 'roll',
+        purchasePrice: 900,
+        status: 'draft',
+      },
+    },
   });
-  batch.set(doc(adminDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing'), {
-    productId: 'prd_priced_001',
-    supplierId: null,
-    purchasePrice: 1650,
-    currency: 'INR',
-    supplierDiscountPercent: 8,
-    confidentialNotes: 'Factory direct slab pricing.',
-    updatedBy: CATALOGUE_ADMIN_UID,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    schemaVersion: SCHEMA_VERSION,
+  assert.equal(ghostRes.status, 400);
+
+  // 2. Atomic server creation stores purchasePrice ONLY in /products/{id}/privatePricing/pricing
+  const created = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-PR-001',
+        name: 'Fluted Walnut Panel',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        sellingPrice: 3200,
+        mrp: 4000,
+        gstRate: 18,
+        status: 'draft',
+      },
+      privatePricing: {
+        supplierId: 'sup_delhi_01',
+        purchasePrice: 1650,
+        currency: 'INR',
+        supplierDiscountPercent: 8,
+        confidentialNotes: 'Factory direct slab pricing.',
+      },
+    },
   });
-  await assertSucceeds(batch.commit());
+  assert.equal(created.status, 201);
+  const productId = String(created.json.productId);
 
-  // Unauthenticated and non-admin viewer cannot read or mutate private pricing
-  await assertFails(getDoc(doc(unauthDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing')));
-  await assertFails(getDoc(doc(viewerDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing')));
-  await assertFails(
-    updateDoc(doc(viewerDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing'), {
-      purchasePrice: 1,
-      updatedBy: VIEWER_UID,
-      updatedAt: serverTimestamp(),
-    }),
-  );
+  const publicDoc = await assertSucceeds(getDoc(doc(adminDb, 'products', productId)));
+  assert.equal('purchasePrice' in (publicDoc.data() ?? {}), false);
 
-  // Admin can read and update private pricing, but cannot hard-delete it
   const pricingSnap = await assertSucceeds(
-    getDoc(doc(adminDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing')),
+    getDoc(doc(adminDb, 'products', productId, 'privatePricing', 'pricing')),
   );
+  assert.equal(pricingSnap.exists(), true);
   assert.equal(pricingSnap.data()?.purchasePrice, 1650);
-  await assertSucceeds(
-    updateDoc(doc(adminDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing'), {
-      purchasePrice: 1700,
-      updatedBy: CATALOGUE_ADMIN_UID,
+
+  // 3. Unauthenticated and viewer cannot read privatePricing
+  await assertPermissionDenied(
+    getDoc(doc(unauthDb, 'products', productId, 'privatePricing', 'pricing')),
+    'unauth privatePricing get',
+  );
+  await assertPermissionDenied(
+    getDoc(doc(viewerDb, 'products', productId, 'privatePricing', 'pricing')),
+    'viewer privatePricing get',
+  );
+
+  // 4. Direct client writes (create, update, delete) to privatePricing are denied EVEN for super_admin
+  await assertPermissionDenied(
+    updateDoc(doc(superAdminDb, 'products', productId, 'privatePricing', 'pricing'), {
+      purchasePrice: 1,
+      updatedBy: SUPER_ADMIN_UID,
       updatedAt: serverTimestamp(),
     }),
+    'direct client super_admin privatePricing update',
   );
-  await assertFails(
-    deleteDoc(doc(adminDb, 'products', 'prd_priced_001', 'privatePricing', 'pricing')),
+  await assertPermissionDenied(
+    deleteDoc(doc(superAdminDb, 'products', productId, 'privatePricing', 'pricing')),
+    'direct client super_admin privatePricing delete',
   );
+
+  // 5. Server-side update modifies privatePricing atomically
+  const updated = await apiRequest('PUT', `/api/v1/products/${productId}`, {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-PR-001',
+        name: 'Fluted Walnut Panel',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        sellingPrice: 3200,
+        mrp: 4000,
+        gstRate: 18,
+        status: 'draft',
+      },
+      privatePricing: {
+        supplierId: 'sup_delhi_01',
+        purchasePrice: 1700,
+        currency: 'INR',
+        supplierDiscountPercent: 8,
+        confidentialNotes: 'Revised Q3 slab.',
+      },
+    },
+  });
+  assert.equal(updated.status, 200);
+  const pricingAfter = await assertSucceeds(
+    getDoc(doc(adminDb, 'products', productId, 'privatePricing', 'pricing')),
+  );
+  assert.equal(pricingAfter.data()?.purchasePrice, 1700);
 });
 
 test('8. Audit log immutability and existing 9 categories integrity are enforced', async () => {
@@ -1138,66 +1509,272 @@ test('11. Named database consistency: Firestore client, Storage cross-service ru
   }
 });
 
-test('12. Product write security regression: unauthorized roles and shadow purchasePrice updates fail strictly with PERMISSION_DENIED', async () => {
-  const { db: unauthDb } = createTestClients(undefined);
-  const { db: viewerDb } = authClients(VIEWER_UID, 'viewer@example.com', true);
-  const { db: unverifiedDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', false);
-  const { db: inactiveDb } = authClients(INACTIVE_ADMIN_UID, 'revoked@walldecor99.in', true);
-  const { db: adminDb } = authClients(CATALOGUE_ADMIN_UID, 'catalogue@walldecor99.in', true);
+test('12. Direct Firestore write rejection & role-permission boundaries: client product/pricing/variant writes are denied even for super_admin, and reviewer/unauthorized API roles are strictly enforced', async () => {
+  const { db: superAdminDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', true);
+  const { db: catAdminDb } = authClients(CATALOGUE_ADMIN_UID, 'catalogue@walldecor99.in', true);
 
-  // Create a valid product first as active admin
-  await assertSucceeds(
-    setDoc(doc(adminDb, 'products', 'prd_sec_reg_1'), {
-      id: 'prd_sec_reg_1',
-      sku: 'WD99-SEC-01',
-      name: 'Security Regression Panel',
+  // Create a canonical product + variant via authenticated server API first
+  const created = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      product: {
+        sku: 'WD99-SEC-01',
+        name: 'Security Regression Panel',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(created.status, 201);
+  const productId = String(created.json.productId);
+
+  const createdVar = await apiRequest('POST', `/api/v1/products/${productId}/variants`, {
+    token: TOKEN_CATALOGUE_ADMIN,
+    body: {
+      variantSku: 'WD99-SEC-01-V1',
+      label: 'Charcoal Oak',
+      status: 'draft',
+    },
+  });
+  assert.equal(createdVar.status, 201);
+  const variantId = String(createdVar.json.variantId);
+
+  // 1. Direct client Firestore writes to /products, /privatePricing, /productVariants, and /idempotencyKeys MUST fail with PERMISSION_DENIED even for super_admin
+  await assertPermissionDenied(
+    setDoc(doc(superAdminDb, 'products', 'prd_direct_client_blocked'), {
+      id: 'prd_direct_client_blocked',
+      sku: 'WD99-DIRECT-1',
+      name: 'Direct Client Create',
       categoryId: 'cat_wall_panels',
       sellingUnit: 'panel',
+      status: 'draft',
+      createdBy: SUPER_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      schemaVersion: SCHEMA_VERSION,
+    }),
+    'direct client super_admin product create',
+  );
+  await assertPermissionDenied(
+    updateDoc(doc(superAdminDb, 'products', productId), {
+      status: 'published',
+      updatedAt: serverTimestamp(),
+    }),
+    'direct client super_admin product update',
+  );
+  await assertPermissionDenied(
+    deleteDoc(doc(superAdminDb, 'products', productId)),
+    'direct client super_admin product delete',
+  );
+  await assertPermissionDenied(
+    setDoc(doc(catAdminDb, 'productVariants', 'var_direct_client_blocked'), {
+      id: 'var_direct_client_blocked',
+      productId,
+      variantSku: 'WD99-DIRECT-V',
+      label: 'Direct Variant',
       status: 'draft',
       createdBy: CATALOGUE_ADMIN_UID,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       schemaVersion: SCHEMA_VERSION,
     }),
+    'direct client variant create',
+  );
+  await assertPermissionDenied(
+    deleteDoc(doc(superAdminDb, 'productVariants', variantId)),
+    'direct client variant delete',
+  );
+  await assertPermissionDenied(
+    getDocs(collection(superAdminDb, 'idempotencyKeys')),
+    'direct client idempotencyKeys list',
   );
 
-  // Unauthorized create attempts fail strictly with PERMISSION_DENIED
-  for (const [label, dbClient, actorUid] of [
-    ['unauthenticated create', unauthDb, 'anon'],
-    ['viewer create', viewerDb, VIEWER_UID],
-    ['unverified admin create', unverifiedDb, SUPER_ADMIN_UID],
-    ['inactive admin create', inactiveDb, INACTIVE_ADMIN_UID],
-  ] as const) {
-    await assertPermissionDenied(
-      setDoc(doc(dbClient, 'products', `prd_unauth_${actorUid}`), {
-        id: `prd_unauth_${actorUid}`,
-        sku: 'WD99-UNAUTH-1',
-        name: 'Unauthorized Product',
+  // 2. Unauthenticated, viewer, unverified, and inactive admins are rejected by server API (401/403)
+  const unauthRes = await apiRequest('POST', '/api/v1/products', {
+    body: {
+      product: {
+        sku: 'WD99-UNAUTH',
+        name: 'No Auth',
         categoryId: 'cat_wall_panels',
         sellingUnit: 'panel',
         status: 'draft',
-        createdBy: actorUid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-      label,
-    );
+      },
+    },
+  });
+  assert.equal(unauthRes.status, 401);
+
+  for (const [label, tok] of [
+    ['viewer', TOKEN_VIEWER],
+    ['unverified super_admin', TOKEN_UNVERIFIED_ADMIN],
+    ['inactive admin', TOKEN_INACTIVE_ADMIN],
+  ] as const) {
+    const res = await apiRequest('POST', '/api/v1/products', {
+      token: tok,
+      body: {
+        product: {
+          sku: `WD99-DENY-${label.replace(/\W+/g, '').toUpperCase()}`,
+          name: 'Denied Role',
+          categoryId: 'cat_wall_panels',
+          sellingUnit: 'panel',
+          status: 'draft',
+        },
+      },
+    });
+    assert.equal(res.status, 403, `Expected 403 for ${label}`);
   }
 
-  // Unauthorized update attempts and shadow purchasePrice injection on update fail with PERMISSION_DENIED
-  await assertPermissionDenied(
-    updateDoc(doc(viewerDb, 'products', 'prd_sec_reg_1'), {
-      status: 'published',
-      updatedAt: serverTimestamp(),
-    }),
-    'viewer product status update',
+  // 3. Reviewer permission boundaries: denied on create/update/variant/bulk_validate, allowed ONLY on status PATCH
+  const revCreate = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_REVIEWER,
+    body: {
+      product: {
+        sku: 'WD99-REV-NO',
+        name: 'Reviewer Create Blocked',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        status: 'draft',
+      },
+    },
+  });
+  assert.equal(revCreate.status, 403);
+  assert.equal(revCreate.json.error, 'insufficient_role_permission');
+
+  const revUpdate = await apiRequest('PUT', `/api/v1/products/${productId}`, {
+    token: TOKEN_REVIEWER,
+    body: {
+      product: {
+        sku: 'WD99-SEC-01',
+        name: 'Reviewer Full Update Blocked',
+        categoryId: 'cat_wall_panels',
+        sellingUnit: 'panel',
+        status: 'reviewed',
+      },
+    },
+  });
+  assert.equal(revUpdate.status, 403);
+
+  const revVarCreate = await apiRequest('POST', `/api/v1/products/${productId}/variants`, {
+    token: TOKEN_REVIEWER,
+    body: {
+      variantSku: 'WD99-REV-VAR',
+      label: 'Blocked Variant',
+      status: 'draft',
+    },
+  });
+  assert.equal(revVarCreate.status, 403);
+
+  const revVarDelete = await apiRequest(
+    'DELETE',
+    `/api/v1/products/${productId}/variants/${variantId}`,
+    { token: TOKEN_REVIEWER },
   );
-  await assertPermissionDenied(
-    updateDoc(doc(adminDb, 'products', 'prd_sec_reg_1'), {
-      purchasePrice: 950,
-      updatedAt: serverTimestamp(),
-    }),
-    'shadow purchasePrice injection on product update',
+  assert.equal(revVarDelete.status, 403);
+
+  const revStatusOk = await apiRequest('PATCH', `/api/v1/products/${productId}/status`, {
+    token: TOKEN_REVIEWER,
+    body: { status: 'reviewed' },
+  });
+  assert.equal(revStatusOk.status, 200);
+  assert.equal(revStatusOk.json.status, 'reviewed');
+});
+
+test('13. Duplicate requests, idempotency replay/conflict handling, duplicate SKU rejection, and atomic audit log deduplication', async () => {
+  const { db: superAdminDb } = authClients(SUPER_ADMIN_UID, 'owner@walldecor99.in', true);
+
+  const payload = {
+    product: {
+      sku: 'WD99-IDEM-100',
+      name: 'Idempotent Woven Grasscloth',
+      categoryId: 'cat_wallpaper',
+      sellingUnit: 'roll',
+      sellingPrice: 3100,
+      mrp: 3900,
+      gstRate: 18,
+      status: 'draft',
+    },
+    privatePricing: {
+      supplierId: 'sup_delhi_01',
+      purchasePrice: 1550,
+      currency: 'INR',
+      supplierDiscountPercent: 5,
+      confidentialNotes: 'Idempotency test slab',
+    },
+  };
+
+  // 1. First create with Idempotency-Key returns 201
+  const first = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_product_replay_01' },
+    body: payload,
+  });
+  assert.equal(first.status, 201);
+  assert.equal(first.json.idempotentReplay, false);
+  const firstProductId = String(first.json.productId);
+
+  // 2. Identical retry with same Idempotency-Key returns 200 idempotentReplay:true and the EXACT same productId (no duplicate docs or audit logs)
+  const replay = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_product_replay_01' },
+    body: payload,
+  });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.json.idempotentReplay, true);
+  assert.equal(replay.json.productId, firstProductId);
+
+  const allProducts = await assertSucceeds(getDocs(collection(superAdminDb, 'products')));
+  assert.equal(allProducts.size, 1);
+
+  const allAudits = await assertSucceeds(getDocs(collection(superAdminDb, 'auditLogs')));
+  assert.equal(allAudits.size, 1);
+
+  // 3. Reusing the same Idempotency-Key with a DIFFERENT payload returns 409 idempotency_conflict
+  const conflict = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_product_replay_01' },
+    body: {
+      ...payload,
+      product: {
+        ...payload.product,
+        name: 'Tampered Replay Name',
+      },
+    },
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json.error, 'idempotency_conflict');
+
+  // 4. Duplicate SKU with a different Idempotency-Key returns 409 duplicate_sku
+  const dupSku = await apiRequest('POST', '/api/v1/products', {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_product_different_02' },
+    body: payload,
+  });
+  assert.equal(dupSku.status, 409);
+  assert.equal(dupSku.json.error, 'duplicate_sku');
+
+  // 5. Variant creation retry with identical Idempotency-Key does not double-increment variantCount
+  const varBody = {
+    variantSku: 'WD99-IDEM-100-IVORY',
+    label: 'Warm Ivory',
+    status: 'draft',
+  };
+  const varFirst = await apiRequest('POST', `/api/v1/products/${firstProductId}/variants`, {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_var_replay_01' },
+    body: varBody,
+  });
+  assert.equal(varFirst.status, 201);
+  const varReplay = await apiRequest('POST', `/api/v1/products/${firstProductId}/variants`, {
+    token: TOKEN_CATALOGUE_ADMIN,
+    headers: { 'Idempotency-Key': 'idem_var_replay_01' },
+    body: varBody,
+  });
+  assert.equal(varReplay.status, 200);
+  assert.equal(varReplay.json.idempotentReplay, true);
+  assert.equal(varReplay.json.variantId, varFirst.json.variantId);
+
+  const productAfterVarReplay = await assertSucceeds(
+    getDoc(doc(superAdminDb, 'products', firstProductId)),
   );
+  assert.equal(productAfterVarReplay.data()?.variantCount, 1);
 });

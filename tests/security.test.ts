@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   evaluateAdminMigrationReadiness,
+  hasPermission,
   resolveUserRole,
+  ROLE_PERMISSION_MATRIX,
 } from '../src/shared/rbac';
 import { SlidingWindowRateLimiter } from '../src/server/rateLimit';
 import { createApp } from '../server';
@@ -255,6 +257,9 @@ test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload
     if (token === 'valid-super-admin-token-1234567890') {
       return { uid: 'uid_trusted_admin', email: 'admin@walldecor99.in', email_verified: true };
     }
+    if (token === 'valid-reviewer-role-token-12345678') {
+      return { uid: 'uid_reviewer_admin', email: 'reviewer@walldecor99.in', email_verified: true };
+    }
     if (token === 'valid-inactive-admin-token-1234567') {
       return { uid: 'uid_inactive_admin', email: 'old@walldecor99.in', email_verified: true };
     }
@@ -271,6 +276,9 @@ test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload
     if (uid === 'uid_trusted_admin') {
       return { uid, role: 'super_admin', active: true };
     }
+    if (uid === 'uid_reviewer_admin') {
+      return { uid, role: 'reviewer', active: true };
+    }
     if (uid === 'uid_inactive_admin') {
       return { uid, role: 'catalogue_admin', active: false };
     }
@@ -280,7 +288,7 @@ test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload
   const srv = await startTestServer({
     verifier: mockVerifier,
     adminLookup: mockAdminLookup,
-    rateLimitMaxRequests: 25,
+    rateLimitMaxRequests: 40,
   });
 
   try {
@@ -512,11 +520,115 @@ test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload
     assert.equal(batchJson.failed.length, 1);
     assert.equal(batchJson.checkpoint.fitsSingleWriteBatch, true);
     assert.equal(batchJson.checkpoint.partialRecoveryRequired, true);
+
+    // 11. Explicit role-permission matrix: reviewer is denied product create/update/variant/bulk_validate with 403
+    const reviewerCreate = await fetch(`${srv.baseUrl}/api/v1/products`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-reviewer-role-token-12345678',
+      },
+      body: JSON.stringify({
+        product: {
+          sku: 'WD99-REV-BLOCK',
+          name: 'Reviewer Create Blocked',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'draft',
+        },
+      }),
+    });
+    assert.equal(reviewerCreate.status, 403);
+    const revCreateJson = (await reviewerCreate.json()) as { error: string; requiredPermission: string };
+    assert.equal(revCreateJson.error, 'insufficient_role_permission');
+    assert.equal(revCreateJson.requiredPermission, 'product:create');
+
+    const reviewerUpdate = await fetch(`${srv.baseUrl}/api/v1/products/prd_test_1`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-reviewer-role-token-12345678',
+      },
+      body: JSON.stringify({
+        product: {
+          sku: 'WD99-REV-BLOCK',
+          name: 'Reviewer Update Blocked',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          status: 'reviewed',
+        },
+      }),
+    });
+    assert.equal(reviewerUpdate.status, 403);
+
+    const reviewerVariant = await fetch(`${srv.baseUrl}/api/v1/products/prd_test_1/variants`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-reviewer-role-token-12345678',
+      },
+      body: JSON.stringify({
+        variantSku: 'WD99-REV-VAR',
+        label: 'Blocked Variant',
+        status: 'draft',
+      }),
+    });
+    assert.equal(reviewerVariant.status, 403);
+
+    const reviewerBatch = await fetch(`${srv.baseUrl}/api/v1/validate/product-batch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-reviewer-role-token-12345678',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(reviewerBatch.status, 403);
+
+    // 12. Server-side product write endpoints reject unauthenticated (401) and viewer (403)
+    const unauthCreate = await fetch(`${srv.baseUrl}/api/v1/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthCreate.status, 401);
+
+    const viewerStatusPatch = await fetch(`${srv.baseUrl}/api/v1/products/prd_test_1/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-viewer-non-admin-token-12345',
+      },
+      body: JSON.stringify({ status: 'published' }),
+    });
+    assert.equal(viewerStatusPatch.status, 403);
+
+    // 13. Middle-element array attack rejected by server-side Zod before touching Firestore -> 400
+    const badMiddleImages = Array.from({ length: 8 }, (_, i) => `optimized-web/p/img_${i}.webp`);
+    badMiddleImages[4] = 'javascript:alert(1)';
+    const badMiddleRes = await fetch(`${srv.baseUrl}/api/v1/products`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-super-admin-token-1234567890',
+      },
+      body: JSON.stringify({
+        product: {
+          sku: 'WD99-MID-HTTP',
+          name: 'Middle Element HTTP Reject',
+          categoryId: 'cat_wallpaper',
+          sellingUnit: 'roll',
+          additionalImageRefs: badMiddleImages,
+          status: 'draft',
+        },
+      }),
+    });
+    assert.equal(badMiddleRes.status, 400);
   } finally {
     await srv.close();
   }
 
-  // 10. Rate limit HTTP 429 enforcement test
+  // 14. Rate limit HTTP 429 enforcement test
   const tightSrv = await startTestServer({
     verifier: mockVerifier,
     adminLookup: mockAdminLookup,
@@ -532,4 +644,34 @@ test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload
   } finally {
     await tightSrv.close();
   }
+});
+
+test('Explicit ROLE_PERMISSION_MATRIX enforces least privilege across super_admin, catalogue_admin, reviewer, and viewer', () => {
+  assert.equal(Object.keys(ROLE_PERMISSION_MATRIX).length, 4);
+
+  assert.equal(hasPermission('super_admin', 'admin:manage'), true);
+  assert.equal(hasPermission('super_admin', 'product:create'), true);
+  assert.equal(hasPermission('super_admin', 'product:update'), true);
+  assert.equal(hasPermission('super_admin', 'product:status_change'), true);
+  assert.equal(hasPermission('super_admin', 'product:private_pricing_write'), true);
+  assert.equal(hasPermission('super_admin', 'product:variant_write'), true);
+
+  assert.equal(hasPermission('catalogue_admin', 'admin:manage'), false);
+  assert.equal(hasPermission('catalogue_admin', 'product:create'), true);
+  assert.equal(hasPermission('catalogue_admin', 'product:update'), true);
+  assert.equal(hasPermission('catalogue_admin', 'product:status_change'), true);
+  assert.equal(hasPermission('catalogue_admin', 'product:variant_write'), true);
+
+  assert.equal(hasPermission('reviewer', 'product:read'), true);
+  assert.equal(hasPermission('reviewer', 'product:status_change'), true);
+  assert.equal(hasPermission('reviewer', 'product:create'), false);
+  assert.equal(hasPermission('reviewer', 'product:update'), false);
+  assert.equal(hasPermission('reviewer', 'product:private_pricing_write'), false);
+  assert.equal(hasPermission('reviewer', 'product:variant_write'), false);
+  assert.equal(hasPermission('reviewer', 'product:bulk_validate'), false);
+  assert.equal(hasPermission('reviewer', 'admin:manage'), false);
+
+  assert.equal(hasPermission('viewer', 'product:read'), false);
+  assert.equal(hasPermission('viewer', 'product:status_change'), false);
+  assert.equal(hasPermission('viewer', 'product:create'), false);
 });

@@ -30,6 +30,7 @@ test('Zero permanent hardcoded administrator emails exist across rules, RBAC, fr
     'src/shared/rbac.ts',
     'src/server/authMiddleware.ts',
     'src/server/apiRouter.ts',
+    'src/server/productService.ts',
     'src/server/firebaseAdmin.ts',
     'src/contexts/AuthContext.tsx',
     'src/services/firestoreRepos.ts',
@@ -101,7 +102,7 @@ test('GitHub Actions CI workflow configures Java 21, Node 22 + npm 10.9.9, npm c
   assert.ok(pkgKeys.some((k) => k.endsWith('@rolldown/binding-linux-x64-gnu')));
 });
 
-test('firestore.rules enforces global deny-by-default, UID-only /admins auth, and maps all 15 blueprint collections', () => {
+test('firestore.rules enforces global deny-by-default, UID-only /admins auth, server-only product writes, and maps all 15 blueprint collections', () => {
   assert.match(firestoreRules, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;/);
 
   // Pure UID-based lookup on /admins/$(request.auth.uid) using single cached path variable
@@ -112,6 +113,20 @@ test('firestore.rules enforces global deny-by-default, UID-only /admins auth, an
   assert.match(firestoreRules, /exists\(p\) && isActiveAdminDoc\(get\(p\)\.data\)/);
   assert.match(firestoreRules, /d\.active == true && d\.role in \['super_admin', 'catalogue_admin', 'reviewer'\]/);
   assert.doesNotMatch(firestoreRules, /request\.auth\.token\.email\s*==/);
+
+  // Direct client-side writes to /products, /privatePricing, and /productVariants are strictly denied
+  assert.match(
+    firestoreRules,
+    /match \/products\/\{productId\}\s*\{[\s\S]*?allow get: if isAdmin\(\) && isValidId\(productId\);[\s\S]*?allow list: if isAdmin\(\);[\s\S]*?allow create, update, delete: if false;/,
+  );
+  assert.match(
+    firestoreRules,
+    /match \/privatePricing\/\{pricingId\}\s*\{[\s\S]*?allow get: if isAdmin\(\) && isValidId\(productId\) && isValidId\(pricingId\);[\s\S]*?allow list: if isAdmin\(\) && isValidId\(productId\);[\s\S]*?allow create, update, delete: if false;/,
+  );
+  assert.match(
+    firestoreRules,
+    /match \/productVariants\/\{variantId\}\s*\{[\s\S]*?allow get: if isAdmin\(\) && isValidId\(variantId\);[\s\S]*?allow list: if isAdmin\(\);[\s\S]*?allow create, update, delete: if false;/,
+  );
 
   // Verify every function in firestore.rules stays strictly within Firestore's max 10 let-bindings limit
   const fnBodies = firestoreRules.split(/function\s+\w+\([^)]*\)\s*\{/).slice(1);
@@ -166,8 +181,7 @@ test('Dirty Dozen Invariants: rules and schemas block all 12 adversarial vectors
     false,
   );
 
-  // #4: Shadow field injection (purchasePrice forbidden in /products)
-  assert.ok(!firestoreRules.includes("'purchasePrice',\n          'sellingPrice'"));
+  // #4: Shadow field injection (purchasePrice forbidden in /products schema & client writes blocked)
   assert.throws(() =>
     productInputSchema.parse({
       sku: 'SKU-GHOST',
@@ -180,15 +194,33 @@ test('Dirty Dozen Invariants: rules and schemas block all 12 adversarial vectors
   );
 
   // #5: Identity spoofing (createdBy == request.auth.uid)
-  assert.match(firestoreRules, /(incoming\(\)|d)\.createdBy == request\.auth\.uid/);
+  assert.match(firestoreRules, /incoming\(\)\.createdBy == request\.auth\.uid/);
 
   // #6: Resource poisoning via oversized ID (isValidId <= 128 + regex)
   assert.match(firestoreRules, /function isValidId\(id\)/);
   assert.match(firestoreRules, /id\.size\(\) <= 128/);
 
-  // #7: Bounded arrays (searchTags <= 20, additionalImageRefs <= 12)
-  assert.match(firestoreRules, /function isValidImageList\(imgs\)[\s\S]*n <= 12/);
-  assert.match(firestoreRules, /function isValidTagList\(tags\)[\s\S]*n <= 20/);
+  // #7: Bounded arrays & full element validation (searchTags <= 20, additionalImageRefs <= 12)
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'SKU-TAGS-21',
+      name: 'Too Many Tags',
+      categoryId: 'cat_1',
+      sellingUnit: 'roll',
+      status: 'draft',
+      searchTags: Array.from({ length: 21 }, (_, i) => `tag_${i}`),
+    }),
+  );
+  assert.throws(() =>
+    productInputSchema.parse({
+      sku: 'SKU-IMGS-13',
+      name: 'Too Many Images',
+      categoryId: 'cat_1',
+      sellingUnit: 'roll',
+      status: 'draft',
+      additionalImageRefs: Array.from({ length: 13 }, (_, i) => `optimized-web/p/img_${i}.webp`),
+    }),
+  );
 
   // #8: Base64 data:/javascript:/vbscript: schemes & embedded CR/LF newlines blocked in Firestore rules
   assert.match(firestoreRules, /val\.matches\('\^\[\^\\\\r\\\\n\]\+\$'\)/);
@@ -197,12 +229,8 @@ test('Dirty Dozen Invariants: rules and schemas block all 12 adversarial vectors
     /!val\.lower\(\)\.matches\('\^\\\\s\*\(data\|javascript\|vbscript\):\[\\\\s\\\\S\]\*'\)/,
   );
 
-  // #9: Immutable timestamps & creator fields + product category integrity on update
+  // #9: Immutable timestamps & creator fields
   assert.match(firestoreRules, /data\.createdAt == prev\.createdAt && data\.updatedAt == request\.time/);
-  assert.match(
-    firestoreRules,
-    /d\.categoryId == prev\.categoryId \|\| exists\(\/databases\/\$\(database\)\/documents\/categories\/\$\(d\.categoryId\)\)/,
-  );
 
   // #10: Audit logs permanently append-only (update/delete forbidden)
   assert.match(firestoreRules, /match \/auditLogs\/\{logId\}[\s\S]*allow update, delete: if false;/);
