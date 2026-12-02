@@ -52,8 +52,8 @@ Copy `.env.example` to `.env` (never commit `.env` or service account keys):
 ## Quick Start & Verification Commands
 
 ```bash
-# Install dependencies & prepare env template
-npm install
+# Reproducible dependency install & env template
+npm ci
 cp .env.example .env
 
 # Run development server (Port 3000)

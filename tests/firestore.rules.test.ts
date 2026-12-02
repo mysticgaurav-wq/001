@@ -59,17 +59,29 @@ test('Zero permanent hardcoded administrator emails exist across rules, RBAC, fr
   assert.equal(firestoreRules, draftFirestoreRules);
 });
 
-test('GitHub Actions CI workflow configures Java 21, Node 22, Firebase CLI, and real emulator tests on isolated demo project', () => {
+test('GitHub Actions CI workflow configures Java 21, Node 22+, npm ci with lockfile, Firebase CLI, and real emulator tests on isolated demo project', () => {
   const workflowPath = path.join(ROOT, '.github/workflows/phase1a-security-ci.yml');
   assert.ok(fs.existsSync(workflowPath), 'Missing .github/workflows/phase1a-security-ci.yml');
   const workflow = fs.readFileSync(workflowPath, 'utf-8');
   assert.match(workflow, /java-version:\s*['"]?21['"]?/);
-  assert.match(workflow, /node-version:\s*['"]?22['"]?/);
+  assert.match(workflow, /node-version:\s*['"]?(22|24)['"]?/);
+  assert.match(workflow, /npm ci/);
+  assert.doesNotMatch(workflow, /--force|--legacy-peer-deps/);
   assert.match(workflow, /firebase-tools/);
   assert.match(workflow, /firebase emulators:exec/);
   assert.match(workflow, /demo-walldecor99-phase1a/);
   assert.match(workflow, /--only firestore,storage/);
   assert.match(workflow, /npm run test:emulator/);
+
+  const lockPath = path.join(ROOT, 'package-lock.json');
+  assert.ok(fs.existsSync(lockPath), 'Missing package-lock.json for reproducible npm ci');
+  const lockJson = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as {
+    lockfileVersion?: number;
+    packages?: Record<string, { version?: string }>;
+  };
+  assert.ok((lockJson.lockfileVersion ?? 0) >= 2);
+  assert.match(lockJson.packages?.['node_modules/vite']?.version ?? '', /^8\./);
+  assert.match(lockJson.packages?.['node_modules/esbuild']?.version ?? '', /^0\.2[78]\./);
 });
 
 test('firestore.rules enforces global deny-by-default, UID-only /admins auth, and maps all 15 blueprint collections', () => {
