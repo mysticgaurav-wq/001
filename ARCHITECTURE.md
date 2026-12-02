@@ -34,21 +34,25 @@
 ```
 /
 ├── server.ts                          # Cloud Run compatible Express + Vite server
+├── firebase.json                      # Named Firestore DB, rules, indexes & emulator config
 ├── firebase-applet-config.json        # Provisioned Firebase project config
 ├── firebase-blueprint.json            # Canonical schema blueprint IR
-├── firestore.rules                    # Hardened deny-by-default Firestore rules
+├── firestore.rules                    # Hardened UID-only deny-by-default Firestore rules
 ├── firestore.indexes.json             # Composite pagination indexes
-├── storage.rules                      # Hardened Cloud Storage namespace rules
+├── storage.rules                      # Hardened Cloud Storage rules targeting named DB
 ├── eslint.config.mjs                  # @firebase/eslint-plugin-security-rules config
+├── scripts/
+│   └── bootstrap-admin.ts             # Explicit trusted server-side admin bootstrap CLI
 ├── src/
-│   ├── firebase.ts                    # Firebase SDK init, testConnection(), error handler
+│   ├── firebase.ts                    # Client Firebase SDK targeting named Firestore DB
 │   ├── types/domain.ts                # Canonical TypeScript domain contracts
 │   ├── shared/
 │   │   ├── validation.ts              # Shared Zod schemas, margin math, storage path builder
-│   │   ├── rbac.ts                    # Pure RBAC & admin bootstrap evaluation
+│   │   ├── rbac.ts                    # Pure UID-based RBAC evaluation (zero hardcoded emails)
 │   │   └── i18n.ts                    # English & Hindi localization dictionaries
 │   ├── server/
-│   │   ├── authMiddleware.ts          # Server-side Firebase ID token verification
+│   │   ├── firebaseAdmin.ts           # Admin SDK targeting named Firestore DB + UID lookup
+│   │   ├── authMiddleware.ts          # Server-side Firebase ID token + /admins/{uid} auth
 │   │   ├── rateLimit.ts               # Sliding-window per-IP / per-UID rate limiter
 │   │   └── apiRouter.ts               # /api/v1/* validation & security endpoints
 │   ├── services/
@@ -56,7 +60,11 @@
 │   │   └── firestoreRepos.ts          # Paginated Firestore repositories & audit logger
 │   ├── contexts/                      # AuthContext, LocaleContext
 │   └── components/                    # Modular UI shell, SignInGate, 11 admin modules
-└── tests/                             # node:test unit, API security, and rules tests
+└── tests/
+    ├── validation.test.ts             # Pure schema & math unit tests
+    ├── security.test.ts               # UID RBAC, API auth, rate limit & bootstrap CLI tests
+    ├── firestore.rules.test.ts        # Static security rules & named-DB consistency audit
+    └── emulator.rules.test.ts         # Real @firebase/rules-unit-testing emulator suite
 ```
 
 ## 3. Scalability & Performance Principles (1,000 to 100,000+ Products)

@@ -1,73 +1,74 @@
 # Security Summary
 
-**Reviewed Files**: 22  
-**Issues Resolved**: 2
+**Reviewed Files**: 28  
+**Issues Resolved**: 4
 
 ### Issues Resolved
 
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Cross-Service Admin Lookup Mismatch | `storage.rules` | 23 | Cloud Storage admin checks looked up `/databases/(default)/documents/admins/...` instead of the provisioned named Firestore database (`ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`), which would reject valid allowlisted admins on Storage operations. | Medium | Fixed | Updated both `firestore.exists` and `firestore.get` calls in `storage.rules` to target `/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)` and added an automated regression assertion in `tests/firestore.rules.test.ts`. |
-| Unbounded Rate-Limit Env Var Parsing | `src/server/apiRouter.ts` | 53 | Raw `Number(process.env.RATE_LIMIT_*)` coercion could produce `NaN` or non-positive limits if an environment variable was misconfigured, disabling or misbehaving rate limiting. | Medium | Fixed | Added `parseSafeInt` with strict lower/upper bounds (`windowMs`: 1s–1h defaulting to `60000` ms; `maxRequests`: 5–5000 defaulting to `120`) so server-side rate limiting always falls back safely. |
-| Transitive gRPC Advisory in Firebase SDK | `bun.lock` (`@grpc/grpc-js@1.9.16`) | — | `bun audit` flagged a transitive `@grpc/grpc-js` advisory pulled in by `@firebase/firestore-compat` inside `firebase@13.4.0`. The app does not import `@firebase/firestore-compat` or run a gRPC server (`firebase-admin/auth` verifies tokens over HTTPS JWKS). | Low | Needs Follow-Up | Track upstream `firebase` SDK releases and upgrade `firebase` once `@firebase/firestore` updates `@grpc/grpc-js` to `>=1.13.6`. |
+| Hardcoded Administrator Email Authorization | `firestore.rules`, `storage.rules`, `src/shared/rbac.ts`, `src/server/authMiddleware.ts` | 24, 16, 11, 85 | Permanent hardcoded administrator email authorization (`isBootstrapSuperAdmin()` / `DEFAULT_BOOTSTRAP_ADMINS` / `BOOTSTRAP_ADMIN_EMAILS`) bypassed the trusted `/admins/{uid}` allowlist across rules, client RBAC, and server middleware. | High | Fixed | Removed all permanent hardcoded email checks across Firestore rules, Storage rules, frontend RBAC, and Express auth middleware; enforced strict UID-based lookup against `/admins/{uid}` (`active == true` + valid role) and added an explicit operator-run server bootstrap CLI (`scripts/bootstrap-admin.ts`) with `--verify-only` lockout safety checks. |
+| Named Firestore Database Alignment for Admin SDK & Storage | `src/server/firebaseAdmin.ts`, `storage.rules`, `firebase.json` | 73, 18, 3 | Server-side Admin SDK needed explicit binding to the named Firestore database (`ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`), and Storage rules needed role verification alongside active-status checks against that exact named database. | Medium | Fixed | Created `src/server/firebaseAdmin.ts` explicitly binding `getFirestore(app, firestoreDatabaseId)`, updated `storage.rules` to verify both `active == true` and valid role on `/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)`, and added `firebase.json` aligned to the same named database. |
+| Unbounded Rate-Limit Env Var Parsing | `src/server/apiRouter.ts` | 48 | Raw numeric coercion on `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX_REQUESTS` could yield `NaN` or non-positive values when misconfigured. | Medium | Fixed | Enforced `parseSafeInt()` with safe defaults (`60000` ms / `120` requests) and upper/lower bounds, covered by unit tests in `tests/security.test.ts`. |
+| Transitive gRPC Advisory in Firebase SDK | `bun.lock` (`@grpc/grpc-js`) | — | Dependency audit flagged transitive advisories on `@grpc/grpc-js` pulled in via `@firebase/firestore-compat` inside `firebase@13.4.0`. The app does not import `firestore-compat` or expose a gRPC server. | Low | Needs Follow-Up | Track upstream `firebase` releases and upgrade once `@firebase/firestore` bumps `@grpc/grpc-js`. |
 
 ### Safeguards Verified
 
 | Area | File | How It's Protected |
 |---|---|---|
-| Deny-by-Default Firestore Rules | `firestore.rules` | Starts with a global deny catch-all, enforces verified email (`email_verified == true`), restricts all 15 collections to verified admins (or owner on `/users/{uid}`), validates every write with strict `hasAll`/`hasOnly` blueprints, blocks Base64 `data:` blobs, and locks `/auditLogs` as append-only. Passed `@firebase/eslint-plugin-security-rules` with zero errors. |
-| Private Cloud Storage Namespaces | `storage.rules` | Global deny catch-all with 6 admin-only namespaces (`raw-pdfs/`, `extracted-images/`, `cropped-images/`, `optimized-web/`, `thumbnails/`, `exports/`), strict MIME allowlists, byte caps (150 MB PDF / 25 MB image / 50 MB export), and immutability on original PDFs and extracted images. |
-| Server-Side Token Verification & RBAC | `src/server/authMiddleware.ts`, `src/shared/rbac.ts` | Protected `/api/v1/*` routes verify `Authorization: Bearer <Firebase ID Token>` using `firebase-admin/auth`, deny missing/invalid tokens with `401`, deny non-admins and unverified emails with `403`, and never grant automatic admin privileges to newly signed-in users. |
-| Confidential Data Separation | `src/shared/validation.ts`, `src/services/firestoreRepos.ts`, `firestore.rules` | Purchase prices, supplier discounts, and commercial notes are stored strictly in `/products/{id}/privatePricing/pricing` and `/suppliers/{id}`; canonical `/products/{id}` rejects `purchasePrice` via `.strict()` Zod schema and `hasOnly` Firestore rules. |
-| Secrets & Bundle Hygiene | `.env.example`, `.gitignore`, `dist/` | Zero hardcoded private keys or credentials in source code or the compiled `dist/` bundle; `.env*` excluded in `.gitignore` while keeping `.env.example` committed. |
-| Safe Rendering & Headers | `server.ts`, `src/components/` | No `dangerouslySetInnerHTML`, `innerHTML`, `eval()`, or wildcard CORS; `x-powered-by` disabled; `X-Content-Type-Options: nosniff` and `Referrer-Policy` enforced; `256kb` JSON body limit active. |
+| Pure UID-Based Access Control | `firestore.rules`, `storage.rules`, `src/shared/rbac.ts`, `src/server/authMiddleware.ts` | Every privileged read/write requires a verified Firebase Auth token (`email_verified == true`) AND an active UID document in `/admins/{uid}` with role in `['super_admin', 'catalogue_admin', 'reviewer']`. Zero hardcoded emails remain in runtime code or rules. |
+| Explicit Server-Side Bootstrap & Temporary Migration Removal | `scripts/bootstrap-admin.ts`, `src/components/auth/SignInGate.tsx`, `src/services/firestoreRepos.ts`, `src/components/modules/SettingsView.tsx` | One-time in-app UID migration helper has been permanently removed after owner verification; ongoing admin grants occur strictly via verified `super_admin` Settings UI or the operator CLI (`--confirm-owner-authorization`). |
+| Confidential Commercial Data Isolation | `firestore.rules`, `src/shared/validation.ts`, `src/services/firestoreRepos.ts` | Purchase prices and commercial notes live strictly in `/products/{id}/privatePricing/pricing`; supplier contacts live in `/suppliers/{id}`; public `/products/{id}` rejects `purchasePrice` via `.strict()` Zod schema and `hasOnly` Firestore rules. |
+| Append-Only Audit Trail | `firestore.rules`, `src/services/firestoreRepos.ts` | `/auditLogs/{logId}` requires `actorUid == request.auth.uid` and `createdAt == request.time` on create; `update` and `delete` are permanently denied for all roles. |
+| Secrets & Bundle Hygiene | `.env.example`, `.gitignore`, `dist/` | Zero private keys, service account JSON files, or server secrets exist in source code or the compiled `dist/` bundle. Phase 1B variables (`PDF_WORKER_SERVICE_URL`, `PDF_WORKER_SHARED_SECRET`, `GEMINI_API_KEY`) remain optional placeholders. |
+| Real Emulator Integration Coverage & CI | `tests/emulator.rules.test.ts`, `.github/workflows/phase1a-security-ci.yml`, `firebase.json` | GitHub Actions CI (Node.js 22 + Java 21 + Firebase CLI) executes 11 real Firestore & Storage emulator integration test groups on isolated project `demo-walldecor99-phase1a` targeting named DB `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`. |
 
 ---
 
 ## PoC Verification
 
-### 1. Storage Rules Cross-Service Database Lookup Alignment
+### 1. Removal of Hardcoded Admin Email Authorization
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Cross-Service Database ID Mismatch |
-| Impact | Medium |
-| Affected File | `storage.rules:23` |
-| Test Scenario | Non-bootstrap admin present in `/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/{uid}` requesting access to `raw-pdfs/` |
+| Issue Type | Hardcoded Email Bypass in Authorization Layer |
+| Impact | High |
+| Affected File | `firestore.rules:24`, `storage.rules:16`, `src/shared/rbac.ts:11`, `src/server/authMiddleware.ts:85` |
+| Test Scenario | Authenticated user with a verified email matching the former hardcoded address (or any email) but **no** active document in `/admins/{uid}` attempts to access `/api/v1/validate/product`, Firestore `/categories`, or Storage `raw-pdfs/` |
 
 #### How It Was Fixed
-Updated `storage.rules` `isAdmin()` helper to query the provisioned named Firestore database (`ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`) rather than `(default)`.
+Removed `isBootstrapSuperAdmin()`, `DEFAULT_BOOTSTRAP_ADMINS`, and `BOOTSTRAP_ADMIN_EMAILS` from all rules, client RBAC, and server middleware. All layers now require a verified Firebase UID with an active `/admins/{uid}` record in named database `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | Verified admin user requests read/create on `/raw-pdfs/{supplierId}/{catalogueId}/{fileName}` | Enters `isAdmin()` check at `storage.rules:20` |
-| 2 | `firestore.exists` and `firestore.get` evaluate `/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)` | Resolves active admin document from the live database |
-| 3 | `tests/firestore.rules.test.ts` asserts exact DB ID match and absence of `(default)` | **Handled Safely** |
+| 1 | Caller sends a valid Bearer ID token with `email_verified: true` and no `/admins/{uid}` record to `POST /api/v1/validate/product` | Enters `createRequireAuthMiddleware` at `src/server/authMiddleware.ts:62` |
+| 2 | `lookupTrustedAdminRecord(decoded.uid, token)` queries `/admins/{uid}` in `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1` and finds no active record (`null`) | `resolveUserRole()` returns `{ role: 'viewer', isAdmin: false, reason: 'not_authorized_admin' }` |
+| 3 | Middleware returns HTTP `403 Forbidden`; Firestore & Storage rules independently reject the UID via `exists(.../admins/$(request.auth.uid))` | **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** — Storage security rules now reference the exact provisioned Firestore database ID for admin allowlist lookups.
+**Fix Verified** — Administrator authorization now depends exclusively on active UID records in the trusted `/admins` collection with zero hardcoded email bypasses.
 
-### 2. Rate-Limit Environment Variable Resilience
+### 2. Named Firestore Database Consistency Across Admin SDK, Client SDK, and Storage Rules
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Unsafe Configuration Parsing on Rate Limiter |
+| Issue Type | Cross-Service Database ID Alignment |
 | Impact | Medium |
-| Affected File | `src/server/apiRouter.ts:50-65` |
-| Test Scenario | Server booted with invalid `RATE_LIMIT_MAX_REQUESTS="invalid"` or `"-1"` followed by burst requests to `/api/v1/health` |
+| Affected File | `src/server/firebaseAdmin.ts:73`, `storage.rules:18`, `src/firebase.ts:8` |
+| Test Scenario | Active UID admin in named database `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1` triggers server API validation and Storage upload |
 
 #### How It Was Fixed
-Replaced raw `Number(...)` parsing with `parseSafeInt(raw, fallback, min, max)`, clamping values safely and falling back to `60000` ms / `120` requests per window.
+Centralized named database configuration in `src/server/firebaseAdmin.ts` (`getFirestore(app, firestoreDatabaseId)`), synchronized `storage.rules` cross-service lookups to `/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)` with `active == true` and role validation, and aligned `firebase.json`.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | `createApiRouter()` reads `process.env.RATE_LIMIT_WINDOW_MS` and `RATE_LIMIT_MAX_REQUESTS` | Enters `parseSafeInt()` at `src/server/apiRouter.ts:50` |
-| 2 | Invalid, empty, or out-of-range values fail `Number.isFinite` / range bounds | Returns safe fallback (`60000` ms / `120` requests) |
-| 3 | `SlidingWindowRateLimiter` enforces cap and returns HTTP `429` once exceeded (verified in `tests/security.test.ts`) | **Handled Safely** |
+| 1 | Server loads `loadServerFirebaseConfig()` from `firebase-applet-config.json` / env | Resolves `elevated-passkey-5gtt6` and `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1` |
+| 2 | `getAdminFirestore()` binds `getFirestore(app, firestoreDatabaseId)`; `src/firebase.ts` binds client `getFirestore(app, firebaseConfig.firestoreDatabaseId)`; `storage.rules` queries the exact same DB path | All three surfaces target the identical named database |
+| 3 | Verified by automated assertions in `tests/security.test.ts` and `tests/firestore.rules.test.ts` | **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** — Misconfigured rate-limit environment variables can no longer disable server-side throttling.
+**Fix Verified** — Firebase Admin SDK, frontend Firestore client, Storage rules, and `firebase.json` consistently target `ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1`.

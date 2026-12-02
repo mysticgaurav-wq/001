@@ -1,10 +1,7 @@
-import fs from 'fs';
-import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { parseBootstrapAdminEmails, resolveUserRole } from '../shared/rbac';
+import { resolveUserRole, type AdminRole } from '../shared/rbac';
 import { UserRole } from '../types/domain';
+import { getAdminAuth, lookupTrustedAdminRecord } from './firebaseAdmin';
 
 export interface VerifiedTokenPayload {
   uid: string;
@@ -14,6 +11,17 @@ export interface VerifiedTokenPayload {
 }
 
 export type TokenVerifier = (idToken: string) => Promise<VerifiedTokenPayload>;
+
+export interface AdminRecordResult {
+  uid?: string;
+  role: AdminRole;
+  active: boolean;
+}
+
+export type AdminRecordLookup = (
+  uid: string,
+  idToken: string,
+) => Promise<AdminRecordResult | null>;
 
 export interface AuthenticatedContext {
   uid: string;
@@ -25,37 +33,13 @@ export interface AuthenticatedContext {
   reason: string;
 }
 
-function loadFirebaseProjectId(): string | null {
-  if (process.env.FIREBASE_PROJECT_ID && process.env.FIREBASE_PROJECT_ID.trim().length > 0) {
-    return process.env.FIREBASE_PROJECT_ID.trim();
-  }
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(configPath)) {
-      const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as { projectId?: string };
-      if (raw.projectId && raw.projectId !== 'remixed-project-id') {
-        return raw.projectId;
-      }
-    }
-  } catch {
-    // Fallback handled gracefully below
-  }
-  return null;
-}
-
 /**
  * Verifies Firebase ID tokens using firebase-admin/auth without requiring IAM roles
  * (cryptographic verification against Google's public JWKS certificates).
  */
 export function createFirebaseTokenVerifier(): TokenVerifier {
-  const projectId = loadFirebaseProjectId();
-
   return async (idToken: string): Promise<VerifiedTokenPayload> => {
-    if (!projectId) {
-      throw new Error('Firebase project ID is not configured');
-    }
-    const app = getApps().length > 0 ? getApp() : initializeApp({ projectId });
-    const decoded = await getAuth(app).verifyIdToken(idToken);
+    const decoded = await getAdminAuth().verifyIdToken(idToken);
     return {
       uid: decoded.uid,
       email: decoded.email,
@@ -77,13 +61,12 @@ export function extractBearerToken(headerValue?: string): string | null {
 
 export function createRequireAuthMiddleware(options?: {
   verifier?: TokenVerifier;
+  adminLookup?: AdminRecordLookup;
   requireAdmin?: boolean;
-  bootstrapAdminEmails?: string[];
 }) {
   const verifier = options?.verifier ?? createFirebaseTokenVerifier();
+  const adminLookup = options?.adminLookup ?? lookupTrustedAdminRecord;
   const requireAdmin = options?.requireAdmin ?? true;
-  const bootstrapEmails =
-    options?.bootstrapAdminEmails ?? parseBootstrapAdminEmails(process.env.BOOTSTRAP_ADMIN_EMAILS);
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const token = extractBearerToken(req.headers.authorization);
@@ -95,44 +78,56 @@ export function createRequireAuthMiddleware(options?: {
       return;
     }
 
+    let decoded: VerifiedTokenPayload;
     try {
-      const decoded = await verifier(token);
-      const rbac = resolveUserRole(
-        {
-          uid: decoded.uid,
-          email: decoded.email ?? null,
-          emailVerified: decoded.email_verified === true,
-        },
-        bootstrapEmails,
-      );
-
-      const authUser: AuthenticatedContext = {
-        uid: decoded.uid,
-        email: decoded.email ?? null,
-        emailVerified: decoded.email_verified === true,
-        role: rbac.role,
-        isAdmin: rbac.isAdmin,
-        isSuperAdmin: rbac.isSuperAdmin,
-        reason: rbac.reason,
-      };
-
-      res.locals.authUser = authUser;
-
-      if (requireAdmin && !authUser.isAdmin) {
-        res.status(403).json({
-          error: 'forbidden',
-          message: 'Administrator access is required for this endpoint.',
-          reason: authUser.reason,
-        });
-        return;
-      }
-
-      next();
+      decoded = await verifier(token);
     } catch {
       res.status(401).json({
         error: 'invalid_token',
         message: 'Firebase ID token verification failed or token has expired.',
       });
+      return;
     }
+
+    let adminRecord: AdminRecordResult | null = null;
+    if (decoded.email_verified === true) {
+      try {
+        adminRecord = await adminLookup(decoded.uid, token);
+      } catch {
+        // Fail closed: if trusted /admins/{uid} cannot be verified, deny admin privileges.
+        adminRecord = null;
+      }
+    }
+
+    const rbac = resolveUserRole({
+      uid: decoded.uid,
+      email: decoded.email ?? null,
+      emailVerified: decoded.email_verified === true,
+      adminRecordRole: adminRecord?.role ?? null,
+      adminRecordActive: adminRecord?.active === true,
+    });
+
+    const authUser: AuthenticatedContext = {
+      uid: decoded.uid,
+      email: decoded.email ?? null,
+      emailVerified: decoded.email_verified === true,
+      role: rbac.role,
+      isAdmin: rbac.isAdmin,
+      isSuperAdmin: rbac.isSuperAdmin,
+      reason: rbac.reason,
+    };
+
+    res.locals.authUser = authUser;
+
+    if (requireAdmin && !authUser.isAdmin) {
+      res.status(403).json({
+        error: 'forbidden',
+        message: 'Administrator access requires an active UID record in the trusted admins collection.',
+        reason: authUser.reason,
+      });
+      return;
+    }
+
+    next();
   };
 }

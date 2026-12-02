@@ -3,8 +3,8 @@
 ## 1. Data Invariants
 
 1. **Zero-Trust Default Deny**: Every unmapped Firestore path and Cloud Storage prefix is denied by default (`allow read, write: if false`).
-2. **No Self-Assigned Admin Privileges**: A newly authenticated user registering their own `/users/{uid}` document can ONLY create `role: "viewer"` and `status: "pending"`. Only a verified bootstrap super admin or an existing active `/admins/{uid}` super admin can grant admin roles or update user roles.
-3. **Email Verification Mandatory**: Every privileged read/write requires `request.auth != null && request.auth.token.email_verified == true`. Unverified email claims cannot spoof the bootstrap admin email.
+2. **No Self-Assigned Admin Privileges & Zero Hardcoded Emails**: A newly authenticated user registering their own `/users/{uid}` document can ONLY create `role: "viewer"` and `status: "pending"`. Administrator privileges are granted exclusively via active UID documents in `/admins/{uid}` provisioned through the explicit trusted server-side bootstrap CLI (`scripts/bootstrap-admin.ts`) or an existing active `super_admin`.
+3. **Email Verification Mandatory**: Every privileged read/write requires `request.auth != null && request.auth.token.email_verified == true` AND an active `/admins/$(request.auth.uid)` record. Unverified tokens are denied even if the UID exists in `/admins`.
 4. **Confidential Pricing & Supplier Isolation**: Purchase prices (`purchasePrice`), supplier discounts, and confidential supplier records live strictly in `/products/{productId}/privatePricing/{pricingId}` and `/suppliers/{supplierId}`. Canonical `/products/{productId}` documents MUST NOT contain `purchasePrice`.
 5. **Immutable Audit Trail**: `/auditLogs/{logId}` documents are append-only (`create` allowed for verified admins with `actorUid == request.auth.uid`; `update` and `delete` permanently forbidden).
 6. **Temporal & Structural Integrity**: All `createdAt` timestamps must equal `request.time` on creation and remain immutable on update. All `updatedAt` timestamps must equal `request.time`. Every string and list enforces strict `.size()` caps to prevent resource poisoning and Denial-of-Wallet attacks.
@@ -20,7 +20,7 @@
 |---|---|---|---|---|
 | 1 | **Privilege Escalation (Self-Admin)** | `/users/{uid}` (create) | `{ uid, email, role: "super_admin", status: "active", ... }` by non-admin user | `PERMISSION_DENIED` |
 | 2 | **Role Tampering on Update** | `/users/{uid}` (update) | Owner updates own profile adding `role: "catalogue_admin"` | `PERMISSION_DENIED` |
-| 3 | **Unverified Email Spoofing** | `/products/{id}` (create) | Auth token has `email: "aravavin@gmail.com"`, `email_verified: false` | `PERMISSION_DENIED` |
+| 3 | **Unverified Token / Email Bypass Attempt** | `/products/{id}` (create) | Auth token has `email_verified: false` OR verified email with no active `/admins/{uid}` document | `PERMISSION_DENIED` |
 | 4 | **Shadow / Ghost Field Injection** | `/products/{id}` (create) | Valid product payload + ghost key `purchasePrice: 500` or `isApprovedBySystem: true` | `PERMISSION_DENIED` |
 | 5 | **Identity Spoofing (`createdBy`)** | `/categories/{id}` (create) | Admin sends `createdBy: "different-uid-999"` instead of `request.auth.uid` | `PERMISSION_DENIED` |
 | 6 | **Resource Poisoning (Oversized ID)** | `/products/{1500-char-id}` (create) | Document ID length > 128 or contains path-traversal chars `../` | `PERMISSION_DENIED` |

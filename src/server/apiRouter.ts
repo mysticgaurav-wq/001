@@ -13,6 +13,7 @@ import {
   calculateNetMargin,
 } from '../shared/validation';
 import {
+  type AdminRecordLookup,
   type AuthenticatedContext,
   type TokenVerifier,
   createRequireAuthMiddleware,
@@ -22,7 +23,7 @@ import { SCHEMA_VERSION } from '../types/domain';
 
 export interface ApiRouterOptions {
   verifier?: TokenVerifier;
-  bootstrapAdminEmails?: string[];
+  adminLookup?: AdminRecordLookup;
   rateLimitWindowMs?: number;
   rateLimitMaxRequests?: number;
 }
@@ -47,7 +48,12 @@ function sendValidationError(res: Response, error: unknown): void {
   });
 }
 
-function parseSafeInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+export function parseSafeInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   if (!raw || raw.trim() === '') return fallback;
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
@@ -68,14 +74,14 @@ export function createApiRouter(options?: ApiRouterOptions): express.Router {
 
   const requireSignedIn = createRequireAuthMiddleware({
     verifier: options?.verifier,
+    adminLookup: options?.adminLookup,
     requireAdmin: false,
-    bootstrapAdminEmails: options?.bootstrapAdminEmails,
   });
 
   const requireAdmin = createRequireAuthMiddleware({
     verifier: options?.verifier,
+    adminLookup: options?.adminLookup,
     requireAdmin: true,
-    bootstrapAdminEmails: options?.bootstrapAdminEmails,
   });
 
   // Public Cloud Run liveness & readiness probe

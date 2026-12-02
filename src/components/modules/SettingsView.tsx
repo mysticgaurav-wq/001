@@ -4,20 +4,29 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useLocale } from '../../contexts/LocaleContext';
 import { FIREBASE_META } from '../../firebase';
 import {
+  adminsRepo,
   auditLogsRepo,
   settingsRepo,
   usersRepo,
+  type AdminAllowlistEntry,
 } from '../../services/firestoreRepos';
-import { type AuditLog, type Locale, type UserProfile } from '../../types/domain';
+import { type AuditLog, type Locale, type UserProfile, type UserRole } from '../../types/domain';
 
 export function SettingsView() {
-  const { firebaseUser, role, serverVerified, connectionStatus } = useAuth();
+  const { firebaseUser, role, isSuperAdmin, serverVerified, connectionStatus } = useAuth();
   const { setLocale } = useLocale();
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [admins, setAdmins] = useState<AdminAllowlistEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [existsAlready, setExistsAlready] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [savingAdmin, setSavingAdmin] = useState(false);
+  const [newAdminForm, setNewAdminForm] = useState({
+    uid: '',
+    email: '',
+    role: 'catalogue_admin' as Exclude<UserRole, 'viewer'>,
+  });
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,10 +49,11 @@ export function SettingsView() {
     setLoading(true);
     setError(null);
     try {
-      const [cfg, userList, logs] = await Promise.all([
+      const [cfg, userList, logs, adminList] = await Promise.all([
         settingsRepo.getStudioSettings(),
         usersRepo.listUsers(25),
         auditLogsRepo.listRecent(25),
+        isSuperAdmin ? adminsRepo.list(50).catch(() => []) : Promise.resolve([]),
       ]);
       if (cfg) {
         setExistsAlready(true);
@@ -59,16 +69,50 @@ export function SettingsView() {
       }
       setUsers(userList);
       setAuditLogs(logs);
+      setAdmins(adminList);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load settings.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isSuperAdmin]);
 
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
+
+  const handleGrantAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor || !isSuperAdmin) return;
+    setSavingAdmin(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await adminsRepo.grantAdmin(newAdminForm, actor);
+      setNewAdminForm({ uid: '', email: '', role: 'catalogue_admin' });
+      setFeedback('Trusted administrator UID record saved to Firestore (/admins).');
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save administrator UID.');
+    } finally {
+      setSavingAdmin(false);
+    }
+  };
+
+  const handleToggleAdminActive = async (entry: AdminAllowlistEntry) => {
+    if (!actor || !isSuperAdmin || entry.uid === actor.uid) return;
+    setError(null);
+    setFeedback(null);
+    try {
+      await adminsRepo.setActive(entry.uid, !entry.active, actor);
+      setFeedback(
+        `${entry.active ? 'Deactivated' : 'Activated'} administrator UID ${entry.uid}.`,
+      );
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update administrator status.');
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,6 +320,121 @@ export function SettingsView() {
           </dl>
         </section>
       </div>
+
+      {/* Trusted Admin UIDs Table (Super Admin Only) */}
+      {isSuperAdmin && (
+        <section className="bg-[#FFFDF9] border border-[#E5DBCC] rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-[#E5DBCC]">
+            <h3 className="text-sm font-semibold text-[#2B211A]">
+              Trusted Administrator UIDs (/admins · {admins.length})
+            </h3>
+            <p className="text-xs text-[#8A796B] mt-0.5">
+              All Firestore, Storage, and server API authorization checks verify active UID records
+              in this collection.
+            </p>
+          </div>
+          <form
+            onSubmit={(e) => void handleGrantAdmin(e)}
+            className="px-6 py-4 bg-[#FAF7F2] border-b border-[#E5DBCC] grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          >
+            <div className="md:col-span-4">
+              <label htmlFor="admin-uid" className="block text-xs text-[#635347] mb-1">
+                Firebase UID
+              </label>
+              <input
+                id="admin-uid"
+                type="text"
+                required
+                value={newAdminForm.uid}
+                onChange={(e) => setNewAdminForm({ ...newAdminForm, uid: e.target.value })}
+                placeholder="Paste verified user UID"
+                className="w-full px-3 py-2 text-xs font-mono bg-[#FFFDF9] border border-[#E5DBCC] rounded-lg"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <label htmlFor="admin-email" className="block text-xs text-[#635347] mb-1">
+                Verified Email
+              </label>
+              <input
+                id="admin-email"
+                type="email"
+                required
+                value={newAdminForm.email}
+                onChange={(e) => setNewAdminForm({ ...newAdminForm, email: e.target.value })}
+                placeholder="admin@domain.com"
+                className="w-full px-3 py-2 text-xs font-mono bg-[#FFFDF9] border border-[#E5DBCC] rounded-lg"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label htmlFor="admin-role" className="block text-xs text-[#635347] mb-1">
+                Role
+              </label>
+              <select
+                id="admin-role"
+                value={newAdminForm.role}
+                onChange={(e) =>
+                  setNewAdminForm({
+                    ...newAdminForm,
+                    role: e.target.value as Exclude<UserRole, 'viewer'>,
+                  })
+                }
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF9] border border-[#E5DBCC] rounded-lg"
+              >
+                <option value="super_admin">super_admin</option>
+                <option value="catalogue_admin">catalogue_admin</option>
+                <option value="reviewer">reviewer</option>
+              </select>
+            </div>
+            <div className="md:col-span-2">
+              <button
+                type="submit"
+                disabled={savingAdmin}
+                className="w-full px-3 py-2 text-xs font-medium text-[#FAF7F2] bg-[#2B211A] rounded-lg hover:bg-[#3F3127] disabled:opacity-60 cursor-pointer"
+              >
+                {savingAdmin ? 'Saving…' : 'Grant UID'}
+              </button>
+            </div>
+          </form>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-[#E5DBCC] text-xs font-medium text-[#8A796B] bg-[#FAF7F2]">
+                  <th className="py-3 px-4">UID</th>
+                  <th className="py-3 px-4">Email</th>
+                  <th className="py-3 px-4">Role</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#EDE4D6]">
+                {admins.map((a) => (
+                  <tr key={a.uid}>
+                    <td className="py-3 px-4 font-mono text-xs text-[#2B211A]">{a.uid}</td>
+                    <td className="py-3 px-4 font-mono text-xs text-[#635347]">{a.email}</td>
+                    <td className="py-3 px-4 font-mono text-xs text-[#9A7944]">{a.role}</td>
+                    <td className="py-3 px-4 text-xs text-[#635347]">
+                      {a.active ? 'Active' : 'Inactive'}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      {a.uid !== actor?.uid ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleAdminActive(a)}
+                          className="text-xs font-medium text-[#635347] hover:text-[#2B211A] underline cursor-pointer"
+                        >
+                          {a.active ? 'Deactivate' : 'Activate'}
+                        </button>
+                      ) : (
+                        <span className="text-xs text-[#8A796B]">Current session</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Registered Users Table */}
       <section className="bg-[#FFFDF9] border border-[#E5DBCC] rounded-xl overflow-x-auto">

@@ -109,15 +109,15 @@ export const usersRepo = {
     email: string;
     displayName: string;
     photoUrl: string | null;
-    isSuperAdminBootstrap: boolean;
+    isSuperAdmin: boolean;
   }): Promise<UserProfile | null> {
     const path = `users/${input.uid}`;
     try {
       const ref = doc(db, 'users', input.uid);
       const snap = await getDoc(ref);
       if (!snap.exists()) {
-        const initialRole: UserRole = input.isSuperAdminBootstrap ? 'super_admin' : 'viewer';
-        const initialStatus = input.isSuperAdminBootstrap ? 'active' : 'pending';
+        const initialRole: UserRole = input.isSuperAdmin ? 'super_admin' : 'viewer';
+        const initialStatus = input.isSuperAdmin ? 'active' : 'pending';
         await setDoc(ref, {
           uid: input.uid,
           email: input.email,
@@ -132,12 +132,23 @@ export const usersRepo = {
           schemaVersion: SCHEMA_VERSION,
         });
       } else {
-        await updateDoc(ref, {
+        const existingData = snap.data() as Partial<UserProfile>;
+        const updatePayload: Record<string, unknown> = {
           displayName: input.displayName || input.email.split('@')[0] || 'User',
           photoUrl: input.photoUrl ?? null,
           lastLoginAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        // If the user is already verified as an active super_admin in /admins/{uid},
+        // reconcile any earlier pending/viewer profile created before UID migration.
+        if (
+          input.isSuperAdmin &&
+          (existingData.role !== 'super_admin' || existingData.status !== 'active')
+        ) {
+          updatePayload.role = 'super_admin';
+          updatePayload.status = 'active';
+        }
+        await updateDoc(ref, updatePayload);
       }
       const updated = await getDoc(ref);
       return updated.exists() ? (updated.data() as UserProfile) : null;
@@ -154,6 +165,88 @@ export const usersRepo = {
       return snap.docs.map((d) => d.data() as UserProfile);
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
+    }
+  },
+};
+
+export interface AdminAllowlistEntry {
+  uid: string;
+  email: string;
+  role: Exclude<UserRole, 'viewer'>;
+  active: boolean;
+  grantedBy: string;
+  schemaVersion: number;
+}
+
+export const adminsRepo = {
+  async list(pageSize = 50): Promise<AdminAllowlistEntry[]> {
+    const path = 'admins';
+    try {
+      const snap = await getDocs(query(collection(db, path), limit(pageSize)));
+      return snap.docs.map((d) => d.data() as AdminAllowlistEntry);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  },
+
+  async grantAdmin(
+    input: { uid: string; email: string; role: Exclude<UserRole, 'viewer'> },
+    actor: ActorInfo,
+  ): Promise<void> {
+    const uid = input.uid.trim();
+    const email = input.email.trim().toLowerCase();
+    const path = `admins/${uid}`;
+    try {
+      const ref = doc(db, 'admins', uid);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, {
+          role: input.role,
+          active: true,
+          grantedBy: actor.uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          uid,
+          email,
+          role: input.role,
+          active: true,
+          grantedBy: actor.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          schemaVersion: SCHEMA_VERSION,
+        });
+      }
+      await appendAuditLog(
+        actor,
+        'admin.grant',
+        'admin',
+        uid,
+        `Granted ${input.role} access to UID ${uid} (${email})`,
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  },
+
+  async setActive(uid: string, active: boolean, actor: ActorInfo): Promise<void> {
+    const path = `admins/${uid}`;
+    try {
+      await updateDoc(doc(db, 'admins', uid), {
+        active,
+        grantedBy: actor.uid,
+        updatedAt: serverTimestamp(),
+      });
+      await appendAuditLog(
+        actor,
+        active ? 'admin.activate' : 'admin.deactivate',
+        'admin',
+        uid,
+        `${active ? 'Activated' : 'Deactivated'} administrator UID ${uid}`,
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
     }
   },
 };

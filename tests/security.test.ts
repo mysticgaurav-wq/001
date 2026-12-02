@@ -1,58 +1,215 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { resolveUserRole, parseBootstrapAdminEmails } from '../src/shared/rbac';
+import {
+  evaluateAdminMigrationReadiness,
+  resolveUserRole,
+} from '../src/shared/rbac';
 import { SlidingWindowRateLimiter } from '../src/server/rateLimit';
 import { createApp } from '../server';
-import type { TokenVerifier } from '../src/server/authMiddleware';
+import { parseSafeInt } from '../src/server/apiRouter';
+import { loadServerFirebaseConfig } from '../src/server/firebaseAdmin';
+import type { AdminRecordLookup, TokenVerifier } from '../src/server/authMiddleware';
+import {
+  assertExplicitOwnerAuthorization,
+  parseBootstrapArgs,
+  validateBootstrapPayload,
+} from '../scripts/bootstrap-admin';
 
 process.env.NODE_ENV = 'test';
 
-test('RBAC denies unauthenticated, unverified, and newly registered non-admin users', () => {
+test('Pure UID-based RBAC denies all emails without an active /admins/{uid} record', () => {
   assert.equal(resolveUserRole(null).isAdmin, false);
 
-  // Email spoofing with emailVerified = false must be denied
-  const spoof = resolveUserRole({
-    uid: 'uid_spoof',
-    email: 'aravavin@gmail.com',
-    emailVerified: false,
-  });
-  assert.equal(spoof.isAdmin, false);
-  assert.equal(spoof.reason, 'email_not_verified');
-
-  // Newly signed-in verified user gets viewer only (no automatic admin privilege)
-  const newUser = resolveUserRole({
-    uid: 'uid_new',
-    email: 'random.new.user@example.com',
+  // Even a verified email with NO /admins/{uid} record MUST be denied (zero hardcoded email bypass)
+  const noAdminRecord = resolveUserRole({
+    uid: 'uid_verified_no_record',
+    email: 'owner@walldecor99.in',
     emailVerified: true,
   });
-  assert.equal(newUser.isAdmin, false);
-  assert.equal(newUser.role, 'viewer');
+  assert.equal(noAdminRecord.isAdmin, false);
+  assert.equal(noAdminRecord.role, 'viewer');
+  assert.equal(noAdminRecord.reason, 'not_authorized_admin');
 
-  // Inactive /admins record must be denied
+  // Unverified email MUST be denied even if an active /admins/{uid} record exists
+  const unverifiedWithAdmin = resolveUserRole({
+    uid: 'uid_unverified_admin',
+    email: 'admin@walldecor99.in',
+    emailVerified: false,
+    adminRecordRole: 'super_admin',
+    adminRecordActive: true,
+  });
+  assert.equal(unverifiedWithAdmin.isAdmin, false);
+  assert.equal(unverifiedWithAdmin.reason, 'email_not_verified');
+
+  // Inactive /admins/{uid} record MUST be denied
   const suspendedAdmin = resolveUserRole({
     uid: 'uid_suspended',
-    email: 'former.admin@example.com',
+    email: 'former.admin@walldecor99.in',
     emailVerified: true,
     adminRecordRole: 'catalogue_admin',
     adminRecordActive: false,
   });
   assert.equal(suspendedAdmin.isAdmin, false);
+  assert.equal(suspendedAdmin.reason, 'not_authorized_admin');
 
-  // Verified bootstrap super admin is granted access
-  const superAdmin = resolveUserRole({
-    uid: 'uid_owner',
-    email: 'aravavin@gmail.com',
+  // Active UID record in /admins/{uid} with verified email is authorized
+  const activeSuperAdmin = resolveUserRole({
+    uid: 'uid_super_admin_1',
+    email: 'owner@walldecor99.in',
     emailVerified: true,
+    adminRecordRole: 'super_admin',
+    adminRecordActive: true,
   });
-  assert.equal(superAdmin.isAdmin, true);
-  assert.equal(superAdmin.isSuperAdmin, true);
-  assert.equal(superAdmin.role, 'super_admin');
+  assert.equal(activeSuperAdmin.isAdmin, true);
+  assert.equal(activeSuperAdmin.isSuperAdmin, true);
+  assert.equal(activeSuperAdmin.role, 'super_admin');
+  assert.equal(activeSuperAdmin.reason, 'trusted_admin_uid');
 
-  // Env bootstrap allowlist parsing
-  const emails = parseBootstrapAdminEmails('ops@walldecor99.in, INVALID, OPS@WALLDECOR99.IN');
-  assert.ok(emails.includes('aravavin@gmail.com'));
-  assert.ok(emails.includes('ops@walldecor99.in'));
+  const activeCatalogueAdmin = resolveUserRole({
+    uid: 'uid_cat_admin_1',
+    email: 'ops@walldecor99.in',
+    emailVerified: true,
+    adminRecordRole: 'catalogue_admin',
+    adminRecordActive: true,
+  });
+  assert.equal(activeCatalogueAdmin.isAdmin, true);
+  assert.equal(activeCatalogueAdmin.isSuperAdmin, false);
+  assert.equal(activeCatalogueAdmin.role, 'catalogue_admin');
+});
+
+test('Administrator migration lockout regression: blocks UID-only rules cutover unless an active super_admin UID exists', () => {
+  // Empty /admins collection -> MUST block cutover to prevent admin lockout
+  const emptyCheck = evaluateAdminMigrationReadiness([]);
+  assert.equal(emptyCheck.safeToDeployUidOnlyRules, false);
+  assert.equal(emptyCheck.reason, 'no_active_super_admin');
+
+  // Only inactive super_admin -> MUST block cutover
+  const inactiveSuperCheck = evaluateAdminMigrationReadiness([
+    { uid: 'uid_owner', email: 'owner@walldecor99.in', role: 'super_admin', active: false },
+  ]);
+  assert.equal(inactiveSuperCheck.safeToDeployUidOnlyRules, false);
+  assert.equal(inactiveSuperCheck.reason, 'no_active_super_admin');
+
+  // Only catalogue_admin (no super_admin) -> MUST block cutover (cannot manage /admins)
+  const noSuperCheck = evaluateAdminMigrationReadiness([
+    { uid: 'uid_ops', email: 'ops@walldecor99.in', role: 'catalogue_admin', active: true },
+  ]);
+  assert.equal(noSuperCheck.safeToDeployUidOnlyRules, false);
+  assert.equal(noSuperCheck.activeAdminCount, 1);
+  assert.equal(noSuperCheck.activeSuperAdminCount, 0);
+
+  // Malformed record with empty UID -> MUST block cutover
+  const invalidCheck = evaluateAdminMigrationReadiness([
+    { uid: '', email: 'owner@walldecor99.in', role: 'super_admin', active: true },
+  ]);
+  assert.equal(invalidCheck.safeToDeployUidOnlyRules, false);
+  assert.equal(invalidCheck.reason, 'invalid_records');
+
+  // Active super_admin UID present -> SAFE to cut over
+  const readyCheck = evaluateAdminMigrationReadiness([
+    { uid: 'uid_owner_verified', email: 'owner@walldecor99.in', role: 'super_admin', active: true },
+  ]);
+  assert.equal(readyCheck.safeToDeployUidOnlyRules, true);
+  assert.equal(readyCheck.activeSuperAdminCount, 1);
+  assert.equal(readyCheck.reason, 'ready');
+});
+
+test('Server Firebase configuration consistently targets the verified project, named Firestore DB, and Storage bucket', () => {
+  const cfg = loadServerFirebaseConfig();
+  assert.equal(cfg.projectId, 'elevated-passkey-5gtt6');
+  assert.equal(cfg.firestoreDatabaseId, 'ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1');
+  assert.equal(cfg.storageBucket, 'elevated-passkey-5gtt6.firebasestorage.app');
+});
+
+test('Future Phase 1B PDF worker and Gemini env vars remain strictly optional for Phase 1A server startup', () => {
+  const prevUrl = process.env.PDF_WORKER_SERVICE_URL;
+  const prevSecret = process.env.PDF_WORKER_SHARED_SECRET;
+  const prevGemini = process.env.GEMINI_API_KEY;
+  try {
+    delete process.env.PDF_WORKER_SERVICE_URL;
+    delete process.env.PDF_WORKER_SHARED_SECRET;
+    delete process.env.GEMINI_API_KEY;
+    const app = createApp();
+    assert.ok(app, 'Express app must initialize cleanly without Phase 1B worker env vars');
+  } finally {
+    if (prevUrl !== undefined) process.env.PDF_WORKER_SERVICE_URL = prevUrl;
+    if (prevSecret !== undefined) process.env.PDF_WORKER_SHARED_SECRET = prevSecret;
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+  }
+});
+
+test('Rate-limit safe integer parsing enforces defaults (60000ms / 120 reqs) on missing or invalid env values', () => {
+  assert.equal(parseSafeInt(undefined, 60_000, 1_000, 3_600_000), 60_000);
+  assert.equal(parseSafeInt('', 120, 5, 5_000), 120);
+  assert.equal(parseSafeInt('not-a-number', 120, 5, 5_000), 120);
+  assert.equal(parseSafeInt('-50', 120, 5, 5_000), 120);
+  assert.equal(parseSafeInt('99999999', 120, 5, 5_000), 120);
+  assert.equal(parseSafeInt('60000', 60_000, 1_000, 3_600_000), 60_000);
+  assert.equal(parseSafeInt('120', 120, 5, 5_000), 120);
+});
+
+test('Server-side bootstrap CLI requires explicit owner authorization before privileged writes and validates schema fields', () => {
+  const verifyArgs = parseBootstrapArgs(['--verify-only']);
+  assert.equal(verifyArgs.verifyOnly, true);
+  assert.equal(verifyArgs.role, 'super_admin');
+  assert.doesNotThrow(() => assertExplicitOwnerAuthorization(verifyArgs));
+
+  const dryRunArgs = parseBootstrapArgs([
+    '--uid',
+    'uid_owner_99',
+    '--email',
+    'Owner@Walldecor99.in',
+    '--role',
+    'super_admin',
+    '--dry-run',
+  ]);
+  assert.equal(dryRunArgs.uid, 'uid_owner_99');
+  assert.equal(dryRunArgs.email, 'owner@walldecor99.in');
+  assert.equal(dryRunArgs.dryRun, true);
+  assert.doesNotThrow(() => assertExplicitOwnerAuthorization(dryRunArgs));
+
+  // Privileged write WITHOUT --confirm-owner-authorization MUST be rejected
+  const unconfirmedWrite = parseBootstrapArgs([
+    '--uid',
+    'uid_owner_99',
+    '--email',
+    'owner@walldecor99.in',
+    '--role',
+    'super_admin',
+  ]);
+  assert.throws(() => assertExplicitOwnerAuthorization(unconfirmedWrite));
+
+  // Privileged write WITH --confirm-owner-authorization is accepted
+  const confirmedWrite = parseBootstrapArgs([
+    '--uid',
+    'uid_owner_99',
+    '--email',
+    'owner@walldecor99.in',
+    '--role',
+    'super_admin',
+    '--confirm-owner-authorization',
+  ]);
+  assert.doesNotThrow(() => assertExplicitOwnerAuthorization(confirmedWrite));
+
+  const payload = validateBootstrapPayload({
+    uid: 'uid_owner_99',
+    email: 'Owner@Walldecor99.in',
+    role: 'super_admin',
+  });
+  assert.equal(payload.uid, 'uid_owner_99');
+  assert.equal(payload.email, 'owner@walldecor99.in');
+  assert.equal(payload.active, true);
+  assert.equal(payload.grantedBy, 'server_bootstrap_cli');
+  assert.equal(payload.schemaVersion, 1);
+
+  assert.throws(() => parseBootstrapArgs(['--role', 'root_god']));
+  assert.throws(() =>
+    validateBootstrapPayload({ uid: '../evil', email: 'a@b.com', role: 'super_admin' }),
+  );
+  assert.throws(() =>
+    validateBootstrapPayload({ uid: 'valid_uid', email: 'not-an-email', role: 'super_admin' }),
+  );
 });
 
 test('SlidingWindowRateLimiter enforces per-key request limits and resets after window', () => {
@@ -65,19 +222,18 @@ test('SlidingWindowRateLimiter enforces per-key request limits and resets after 
   assert.equal(blocked.allowed, false);
   assert.equal(blocked.remaining, 0);
 
-  // Different key unaffected
   assert.equal(limiter.check('ip:2', 4000).allowed, true);
-
-  // After window expires, requests are allowed again
   assert.equal(limiter.check('ip:1', 12_000).allowed, true);
 });
 
 async function startTestServer(options?: {
   verifier?: TokenVerifier;
+  adminLookup?: AdminRecordLookup;
   rateLimitMaxRequests?: number;
 }) {
   const app = createApp({
     verifier: options?.verifier,
+    adminLookup: options?.adminLookup,
     rateLimitMaxRequests: options?.rateLimitMaxRequests ?? 50,
     rateLimitWindowMs: 60_000,
   });
@@ -94,23 +250,41 @@ async function startTestServer(options?: {
   };
 }
 
-test('Express /api/v1 enforces 401 unauthorized, 403 non-admin, 400 schema validation, and 429 rate limiting', async () => {
+test('Express /api/v1 enforces UID-based /admins auth (401/403), maximum payload bounds (400/200), and 429 rate limiting', async () => {
   const mockVerifier: TokenVerifier = async (token: string) => {
     if (token === 'valid-super-admin-token-1234567890') {
-      return { uid: 'uid_admin', email: 'aravavin@gmail.com', email_verified: true };
+      return { uid: 'uid_trusted_admin', email: 'admin@walldecor99.in', email_verified: true };
+    }
+    if (token === 'valid-inactive-admin-token-1234567') {
+      return { uid: 'uid_inactive_admin', email: 'old@walldecor99.in', email_verified: true };
     }
     if (token === 'valid-viewer-non-admin-token-12345') {
       return { uid: 'uid_viewer', email: 'viewer@example.com', email_verified: true };
     }
-    if (token === 'unverified-admin-email-token-12345') {
-      return { uid: 'uid_unverified', email: 'aravavin@gmail.com', email_verified: false };
+    if (token === 'unverified-admin-uid-token-1234567') {
+      return { uid: 'uid_trusted_admin', email: 'admin@walldecor99.in', email_verified: false };
     }
     throw new Error('Invalid token');
   };
 
-  const srv = await startTestServer({ verifier: mockVerifier, rateLimitMaxRequests: 25 });
+  const mockAdminLookup: AdminRecordLookup = async (uid: string) => {
+    if (uid === 'uid_trusted_admin') {
+      return { uid, role: 'super_admin', active: true };
+    }
+    if (uid === 'uid_inactive_admin') {
+      return { uid, role: 'catalogue_admin', active: false };
+    }
+    return null;
+  };
+
+  const srv = await startTestServer({
+    verifier: mockVerifier,
+    adminLookup: mockAdminLookup,
+    rateLimitMaxRequests: 25,
+  });
+
   try {
-    // 1. Health endpoint is public
+    // 1. Public health endpoint
     const health = await fetch(`${srv.baseUrl}/api/v1/health`);
     assert.equal(health.status, 200);
     const healthJson = (await health.json()) as { status: string; phase: string };
@@ -131,7 +305,7 @@ test('Express /api/v1 enforces 401 unauthorized, 403 non-admin, 400 schema valid
     });
     assert.equal(badToken.status, 401);
 
-    // 4. Verified non-admin viewer -> /auth/me returns 200 with isAdmin:false, but admin route returns 403
+    // 4. Verified non-admin viewer -> /auth/me 200 with isAdmin:false, admin endpoint -> 403
     const viewerMe = await fetch(`${srv.baseUrl}/api/v1/auth/me`, {
       headers: { Authorization: 'Bearer valid-viewer-non-admin-token-12345' },
     });
@@ -158,19 +332,30 @@ test('Express /api/v1 enforces 401 unauthorized, 403 non-admin, 400 schema valid
     });
     assert.equal(viewerBlocked.status, 403);
 
-    // 5. Unverified email spoofing admin email -> 403
+    // 5. Inactive /admins/{uid} record -> 403
+    const inactiveBlocked = await fetch(`${srv.baseUrl}/api/v1/validate/category`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-inactive-admin-token-1234567',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(inactiveBlocked.status, 403);
+
+    // 6. Unverified email even with active admin UID -> 403
     const unverifiedBlocked = await fetch(`${srv.baseUrl}/api/v1/validate/category`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer unverified-admin-email-token-12345',
+        Authorization: 'Bearer unverified-admin-uid-token-1234567',
       },
       body: JSON.stringify({}),
     });
     assert.equal(unverifiedBlocked.status, 403);
 
-    // 6. Verified super admin -> valid product & privatePricing passes with margin calculation
-    const adminValid = await fetch(`${srv.baseUrl}/api/v1/validate/product`, {
+    // 7. Verified active UID admin -> valid maximum-boundary product + privatePricing passes
+    const maxProductRes = await fetch(`${srv.baseUrl}/api/v1/validate/product`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -178,29 +363,57 @@ test('Express /api/v1 enforces 401 unauthorized, 403 non-admin, 400 schema valid
       },
       body: JSON.stringify({
         product: {
-          sku: 'WD99-WP-900',
-          name: 'Champagne Linen Wallpaper',
+          sku: 'W'.repeat(64),
+          supplierProductCode: 'S'.repeat(80),
+          name: 'N'.repeat(200),
+          description: 'D'.repeat(2000),
           categoryId: 'cat_wallpaper',
+          subcategoryId: 'sub_textured',
+          brandId: 'brd_atelier',
+          supplierId: 'sup_delhi',
+          catalogueId: 'catlg_2026',
+          sourcePdfPageNumber: 5000,
+          primaryImageRef: 'optimized-web/prd_max/hero.webp',
+          additionalImageRefs: Array.from(
+            { length: 12 },
+            (_, idx) => `optimized-web/prd_max/img_${idx}.webp`,
+          ),
+          colour: 'Warm Walnut',
+          designPattern: 'Fluted Vertical',
+          material: 'Non-Woven Linen',
+          width: 100000,
+          height: 100000,
+          length: 100000,
+          thickness: 10000,
+          coverageArea: 100000,
+          measurementUnit: 'mm',
           sellingUnit: 'roll',
           sellingPrice: 2400,
+          mrp: 3200,
+          gstRate: 18,
+          stockQuantity: 10000000,
+          minOrderQuantity: 1,
+          searchTags: Array.from({ length: 20 }, (_, idx) => `tag_${idx}`),
           status: 'draft',
         },
         privatePricing: {
           purchasePrice: 1500,
           currency: 'INR',
+          supplierDiscountPercent: 10,
+          confidentialNotes: 'C'.repeat(1000),
         },
       }),
     });
-    assert.equal(adminValid.status, 200);
-    const adminValidJson = (await adminValid.json()) as {
+    assert.equal(maxProductRes.status, 200);
+    const maxJson = (await maxProductRes.json()) as {
       valid: boolean;
       computed: { marginAmount: number; marginPercent: number };
     };
-    assert.equal(adminValidJson.valid, true);
-    assert.equal(adminValidJson.computed.marginAmount, 900);
-    assert.equal(adminValidJson.computed.marginPercent, 37.5);
+    assert.equal(maxJson.valid, true);
+    assert.equal(maxJson.computed.marginAmount, 900);
+    assert.equal(maxJson.computed.marginPercent, 37.5);
 
-    // 7. Verified super admin attempting to inject purchasePrice into public product -> 400
+    // 8. Ghost field purchasePrice injected into public product -> 400
     const ghostField = await fetch(`${srv.baseUrl}/api/v1/validate/product`, {
       method: 'POST',
       headers: {
@@ -220,7 +433,7 @@ test('Express /api/v1 enforces 401 unauthorized, 403 non-admin, 400 schema valid
     });
     assert.equal(ghostField.status, 400);
 
-    // 8. Storage upload plan rejects path traversal -> 400
+    // 9. Storage upload plan rejects path traversal -> 400
     const traversal = await fetch(`${srv.baseUrl}/api/v1/storage/plan-upload`, {
       method: 'POST',
       headers: {
@@ -240,8 +453,12 @@ test('Express /api/v1 enforces 401 unauthorized, 403 non-admin, 400 schema valid
     await srv.close();
   }
 
-  // 9. Rate limit HTTP 429 enforcement test
-  const tightSrv = await startTestServer({ verifier: mockVerifier, rateLimitMaxRequests: 2 });
+  // 10. Rate limit HTTP 429 enforcement test
+  const tightSrv = await startTestServer({
+    verifier: mockVerifier,
+    adminLookup: mockAdminLookup,
+    rateLimitMaxRequests: 2,
+  });
   try {
     const r1 = await fetch(`${tightSrv.baseUrl}/api/v1/health`);
     const r2 = await fetch(`${tightSrv.baseUrl}/api/v1/health`);

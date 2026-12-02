@@ -13,16 +13,11 @@ service firebase.storage {
       return request.auth != null && request.auth.token.email_verified == true;
     }
 
-    function isBootstrapSuperAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'aravavin@gmail.com';
-    }
-
     function isAdmin() {
-      return isBootstrapSuperAdmin() || (
-        isVerifiedUser() &&
+      return isVerifiedUser() &&
         firestore.exists(/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)) &&
-        firestore.get(/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)).data.active == true
-      );
+        firestore.get(/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)).data.active == true &&
+        firestore.get(/databases/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1/documents/admins/$(request.auth.uid)).data.role in ['super_admin', 'catalogue_admin', 'reviewer'];
     }
 
     function isValidObjectSegment(segment) {

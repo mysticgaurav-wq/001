@@ -1,0 +1,91 @@
+name: Phase 1A Security & Emulator CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1a-security-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-phase1a:
+    name: TypeScript, Rules Lint, Emulator Security & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java 21 (Temurin) for Firebase Emulator Suite
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Verify runtime versions
+        run: |
+          node -v
+          npm -v
+          java -version
+
+      - name: Install project dependencies
+        run: npm install --no-fund
+
+      - name: Install Firebase CLI
+        run: |
+          npm install -g firebase-tools@15
+          firebase --version
+
+      - name: Secret & hardcoded-admin hygiene check
+        run: |
+          if git ls-files | grep -E '(^\.env($|\.))|firebase-adminsdk|service-account|serviceAccountKey\.json' | grep -v '^\.env\.example$'; then
+            echo "ERROR: Secret or credential file is tracked in Git!"
+            exit 1
+          fi
+          if grep -rnE "request\.auth\.token\.email\s*==|isBootstrapSuperAdmin|DEFAULT_BOOTSTRAP_ADMINS|BOOTSTRAP_ADMIN_EMAILS|bootstrapOwnSuperAdmin" \
+            firestore.rules DRAFT_firestore.rules storage.rules src/ server.ts scripts/; then
+            echo "ERROR: Hardcoded administrator email rule or temporary migration helper detected!"
+            exit 1
+          fi
+          echo "Secret and RBAC hygiene checks passed."
+
+      - name: TypeScript type-check
+        run: npm run lint
+
+      - name: Firestore security rules ESLint
+        run: npm run lint:rules
+
+      - name: Unit, API security & static invariant tests
+        run: npm test
+
+      - name: Real Firebase Emulator Suite security integration tests (isolated demo project)
+        env:
+          GCLOUD_PROJECT: demo-walldecor99-phase1a
+          FIREBASE_PROJECT_ID: demo-walldecor99-phase1a
+          FIREBASE_DATABASE_ID: ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1
+          FIREBASE_STORAGE_BUCKET: demo-walldecor99-phase1a.firebasestorage.app
+        run: |
+          firebase emulators:exec \
+            --project demo-walldecor99-phase1a \
+            --only firestore,storage \
+            "npm run test:emulator"
+
+      - name: Production build
+        run: npm run build
+
+      - name: Dependency security audit (report)
+        run: npm audit --omit=dev --audit-level=critical || true

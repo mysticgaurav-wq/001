@@ -7,13 +7,84 @@ import { resolveUserRole } from '../src/shared/rbac';
 
 const ROOT = process.cwd();
 const firestoreRules = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf-8');
+const draftFirestoreRules = fs.readFileSync(path.join(ROOT, 'DRAFT_firestore.rules'), 'utf-8');
 const storageRules = fs.readFileSync(path.join(ROOT, 'storage.rules'), 'utf-8');
+const firebaseJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf-8')) as {
+  firestore: { database: string; rules: string; indexes: string };
+  storage: { rules: string };
+};
+const appletConfig = JSON.parse(
+  fs.readFileSync(path.join(ROOT, 'firebase-applet-config.json'), 'utf-8'),
+) as { projectId: string; firestoreDatabaseId: string; storageBucket: string };
 const blueprint = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'firebase-blueprint.json'), 'utf-8'),
 ) as { firestore: Record<string, unknown> };
 
-test('firestore.rules enforces global deny-by-default safety net and maps all 15 blueprint collections', () => {
+const NAMED_DB_ID = 'ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1';
+
+test('Zero permanent hardcoded administrator emails exist across rules, RBAC, frontend, and server auth', () => {
+  const filesToInspect = [
+    'firestore.rules',
+    'DRAFT_firestore.rules',
+    'storage.rules',
+    'src/shared/rbac.ts',
+    'src/server/authMiddleware.ts',
+    'src/server/apiRouter.ts',
+    'src/server/firebaseAdmin.ts',
+    'src/contexts/AuthContext.tsx',
+    'src/services/firestoreRepos.ts',
+    'src/components/auth/SignInGate.tsx',
+  ];
+
+  for (const relPath of filesToInspect) {
+    const content = fs.readFileSync(path.join(ROOT, relPath), 'utf-8');
+    assert.doesNotMatch(
+      content,
+      /request\.auth\.token\.email\s*==|@gmail\.com/i,
+      `Hardcoded administrator email check found in ${relPath}`,
+    );
+    assert.doesNotMatch(
+      content,
+      /isBootstrapSuperAdmin|DEFAULT_BOOTSTRAP_ADMINS|BOOTSTRAP_ADMIN_EMAILS/,
+      `Legacy email bootstrap bypass found in ${relPath}`,
+    );
+    assert.doesNotMatch(
+      content,
+      /bootstrapOwnSuperAdmin|handleOneTimeOwnerMigration|One-Time UID Migration Recovery/,
+      `Temporary one-time migration recovery code still present in ${relPath}`,
+    );
+  }
+
+  // Ensure DRAFT_firestore.rules and firestore.rules stay strictly synchronized
+  assert.equal(firestoreRules, draftFirestoreRules);
+});
+
+test('GitHub Actions CI workflow configures Java 21, Node 22, Firebase CLI, and real emulator tests on isolated demo project', () => {
+  const workflowPath = path.join(ROOT, '.github/workflows/phase1a-security-ci.yml');
+  assert.ok(fs.existsSync(workflowPath), 'Missing .github/workflows/phase1a-security-ci.yml');
+  const workflow = fs.readFileSync(workflowPath, 'utf-8');
+  assert.match(workflow, /java-version:\s*['"]?21['"]?/);
+  assert.match(workflow, /node-version:\s*['"]?22['"]?/);
+  assert.match(workflow, /firebase-tools/);
+  assert.match(workflow, /firebase emulators:exec/);
+  assert.match(workflow, /demo-walldecor99-phase1a/);
+  assert.match(workflow, /--only firestore,storage/);
+  assert.match(workflow, /npm run test:emulator/);
+});
+
+test('firestore.rules enforces global deny-by-default, UID-only /admins auth, and maps all 15 blueprint collections', () => {
   assert.match(firestoreRules, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;/);
+
+  // Pure UID-based lookup on /admins/$(request.auth.uid)
+  assert.match(
+    firestoreRules,
+    /exists\(\/databases\/\$\(database\)\/documents\/admins\/\$\(request\.auth\.uid\)\)/,
+  );
+  assert.match(
+    firestoreRules,
+    /get\(\/databases\/\$\(database\)\/documents\/admins\/\$\(request\.auth\.uid\)\)\.data\.active == true/,
+  );
+  assert.doesNotMatch(firestoreRules, /request\.auth\.token\.email\s*==/);
 
   const requiredMatches = [
     'match /admins/{adminUid}',
@@ -47,10 +118,16 @@ test('Dirty Dozen Invariants: rules and schemas block all 12 adversarial vectors
   );
   assert.match(firestoreRules, /incoming\(\)\.role == existing\(\)\.role/);
 
-  // #3: Email verification required for bootstrap admin (blocks unverified email spoofing)
+  // #3: Email verification required even when /admins/{uid} exists
   assert.match(firestoreRules, /request\.auth\.token\.email_verified == true/);
   assert.equal(
-    resolveUserRole({ uid: 'x', email: 'aravavin@gmail.com', emailVerified: false }).isAdmin,
+    resolveUserRole({
+      uid: 'uid_x',
+      email: 'someone@example.com',
+      emailVerified: false,
+      adminRecordRole: 'super_admin',
+      adminRecordActive: true,
+    }).isAdmin,
     false,
   );
 
@@ -97,8 +174,14 @@ test('Dirty Dozen Invariants: rules and schemas block all 12 adversarial vectors
   assert.doesNotMatch(firestoreRules, /allow (read|list|get): if isSignedIn\(\);/);
 });
 
-test('storage.rules enforces deny-by-default, 6 private namespaces, and immutability on originals', () => {
+test('storage.rules & firebase.json consistently target the named Firestore database and enforce UID-only Storage security', () => {
+  assert.equal(appletConfig.projectId, 'elevated-passkey-5gtt6');
+  assert.equal(appletConfig.firestoreDatabaseId, NAMED_DB_ID);
+  assert.equal(appletConfig.storageBucket, 'elevated-passkey-5gtt6.firebasestorage.app');
+  assert.equal(firebaseJson.firestore.database, NAMED_DB_ID);
+
   assert.match(storageRules, /match \/\{allPaths=\*\*\}\s*\{\s*allow read, write: if false;/);
+  assert.doesNotMatch(storageRules, /request\.auth\.token\.email\s*==/);
 
   for (const prefix of [
     'match /raw-pdfs/{supplierId}/{catalogueId}/{fileName}',
@@ -111,11 +194,13 @@ test('storage.rules enforces deny-by-default, 6 private namespaces, and immutabi
     assert.ok(storageRules.includes(prefix), `Missing storage namespace rule: ${prefix}`);
   }
 
-  // Cross-service admin lookup must target the provisioned named Firestore database
+  // Cross-service admin lookup must target the exact named Firestore DB & validate active + role
   assert.match(
     storageRules,
-    /\/databases\/ai-studio-2d760d50-f8ec-442f-b3af-1502ab9880e1\/documents\/admins\//,
+    new RegExp(`/databases/${NAMED_DB_ID}/documents/admins/\\$\\(request\\.auth\\.uid\\)`),
   );
+  assert.match(storageRules, /\.data\.active == true/);
+  assert.match(storageRules, /\.data\.role in \['super_admin', 'catalogue_admin', 'reviewer'\]/);
   assert.doesNotMatch(storageRules, /\/databases\/\(default\)\//);
 
   // Raw PDFs and extracted images must disallow update & delete

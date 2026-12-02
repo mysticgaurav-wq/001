@@ -21,26 +21,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isBootstrapSuperAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'aravavin@gmail.com';
-    }
-
     function isAdmin() {
-      return isBootstrapSuperAdmin() || (
-        isVerifiedUser() &&
+      return isVerifiedUser() &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['super_admin', 'catalogue_admin', 'reviewer']
-      );
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['super_admin', 'catalogue_admin', 'reviewer'];
     }
 
     function isSuperAdmin() {
-      return isBootstrapSuperAdmin() || (
-        isVerifiedUser() &&
+      return isVerifiedUser() &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin'
-      );
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin';
     }
 
     function incoming() {

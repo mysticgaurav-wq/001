@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+.firebase/
+.playwright-cli/
+*firebase-adminsdk*.json
+*service-account*.json
+serviceAccountKey.json
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Globe, Lock, LogOut, ShieldAlert } from 'lucide-react';
+import { Check, Copy, Globe, Lock, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useLocale } from '../../contexts/LocaleContext';
+import { FIREBASE_META } from '../../firebase';
 
 const HERO_IMAGE = '/src/assets/images/walldecor_studio_hero_1796197880532.jpg';
 
@@ -11,15 +12,29 @@ export function SignInGate() {
     signingIn,
     isAdmin,
     authReason,
+    adminRecordState,
     connectionStatus,
     error,
     signInWithGoogle,
     signOutUser,
+    refreshAuth,
   } = useAuth();
   const { t, toggleLocale } = useLocale();
   const [heroBroken, setHeroBroken] = useState(false);
+  const [copiedUid, setCopiedUid] = useState(false);
 
   const isUnauthorizedSignedIn = Boolean(firebaseUser && !isAdmin);
+
+  const handleCopyUid = async () => {
+    if (!firebaseUser?.uid || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(firebaseUser.uid);
+      setCopiedUid(true);
+      window.setTimeout(() => setCopiedUid(false), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#2B211A] flex flex-col">
@@ -58,31 +73,75 @@ export function SignInGate() {
                       {t.accessDeniedTitle}
                     </h1>
                   </div>
-                  <p className="text-sm text-[#635347] leading-relaxed mb-6">
+                  <p className="text-sm text-[#635347] leading-relaxed mb-5">
                     {t.accessDeniedBody}
                   </p>
-                  <div className="p-4 rounded-lg bg-[#F3ECE1] border border-[#E5DBCC] text-xs text-[#635347] space-y-1.5 mb-8">
+
+                  <div className="p-4 rounded-lg bg-[#F3ECE1] border border-[#E5DBCC] text-xs text-[#635347] space-y-2 mb-5">
                     <div>
                       Signed-in account:{' '}
                       <span className="font-mono text-[#2B211A]">{firebaseUser?.email}</span>
                     </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        Firebase UID:{' '}
+                        <span className="font-mono text-[#2B211A] break-all">
+                          {firebaseUser?.uid}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyUid()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#2B211A] bg-[#FFFDF9] border border-[#DFCEB2] rounded hover:bg-[#FAF7F2] shrink-0 cursor-pointer"
+                        aria-label="Copy Firebase UID"
+                      >
+                        {copiedUid ? (
+                          <Check className="w-3 h-3 text-[#2E5A3E]" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-[#9A7944]" aria-hidden="true" />
+                        )}
+                        <span>{copiedUid ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
                     <div>
                       Authorization state:{' '}
                       <span className="font-mono text-[#2B211A]">{authReason}</span>
+                      {' · '}
+                      <span className="font-mono text-[#635347]">
+                        /admins/{'{uid}'}: {adminRecordState}
+                      </span>
                     </div>
-                    <p className="pt-1 text-[#635347]">
-                      Ask a super administrator to register your UID in the Firestore{' '}
-                      <span className="font-mono">/admins</span> collection before signing in again.
-                    </p>
+                    <div>
+                      Target database:{' '}
+                      <span className="font-mono text-[#2B211A] break-all">
+                        {FIREBASE_META.projectId} / {FIREBASE_META.firestoreDatabaseId}
+                      </span>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void signOutUser()}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium rounded-lg bg-[#2B211A] text-[#FAF7F2] hover:bg-[#3F3127] transition-colors cursor-pointer"
-                  >
-                    <LogOut className="w-4 h-4" aria-hidden="true" />
-                    <span>{t.signOut}</span>
-                  </button>
+
+                  <p className="text-xs text-[#8A796B] leading-relaxed mb-5">
+                    Share your Firebase UID above with an active super administrator to request
+                    authorization in <span className="font-mono">/admins/{'{uid}'}</span>.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void refreshAuth()}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg border border-[#D8C9B0] bg-[#FAF7F2] text-[#2B211A] hover:bg-[#F3ECE1] transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Re-check Admin Access</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void signOutUser()}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-medium rounded-lg bg-[#2B211A] text-[#FAF7F2] hover:bg-[#3F3127] transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{t.signOut}</span>
+                    </button>
+                  </div>
                 </>
               ) : (
                 <>
